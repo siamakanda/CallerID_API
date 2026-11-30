@@ -87,20 +87,20 @@ async def test_docs_are_disabled(client):
         assert (await client.get(path)).status_code == 404, path
 
 
-# -- DNIS behavior -----------------------------------------------------------
+# -- ANI (generated caller ID) is checked; DNIS is never queued ---------------
 
 
-async def test_generate_enqueues_dnis_and_generated_number(app, client):
+async def test_generate_enqueues_only_generated_ani(app, client):
     response = await client.get("/generate", params={"cid": "19138452432"})
     generated = response.text[1:]
 
     registry = app.state.callerid.registry
-    assert await registry.numbers.get_status("9138452432") == PENDING
     assert await registry.numbers.get_status(generated) == PENDING
-    assert (await registry.reports.counts())[PENDING] == 2
+    assert await registry.numbers.get_status("9138452432") is None  # DNIS not queued
+    assert (await registry.reports.counts())[PENDING] == 1
 
 
-async def test_known_dnis_is_not_requeued(app, client):
+async def test_dnis_verdict_is_never_touched(app, client):
     registry = app.state.callerid.registry
     await registry.numbers.enqueue_if_new("9138452432")
     await registry.numbers.save_verdict(
@@ -120,21 +120,23 @@ async def test_worker_promotes_pending_to_whitelisted(app, client):
     await drain(app)
 
     counts = await app.state.callerid.registry.reports.counts()
-    assert counts[WHITELISTED] == 2
+    assert counts[WHITELISTED] == 1
     assert counts[PENDING] == 0
 
 
-async def test_negative_dnis_is_excluded(app, client, monkeypatch):
+async def test_negative_generated_ani_is_excluded(app, client, monkeypatch):
     async def negative(self, numbers):
         return {n: ScrapeResult(phone_number=n, reputation="Negative") for n in numbers}
 
     monkeypatch.setattr("callerid.checking.scraper.ScraperAdapter.check", negative)
 
-    await client.get("/generate", params={"cid": "9138452432"})
+    response = await client.get("/generate", params={"cid": "9138452432"})
+    generated = response.text[1:]
     await drain(app)
 
     registry = app.state.callerid.registry
-    assert await registry.numbers.get_status("9138452432") == EXCLUDED
+    assert await registry.numbers.get_status(generated) == EXCLUDED
+    assert await registry.numbers.get_status("9138452432") is None
 
 
 # -- inspection endpoints ----------------------------------------------------
@@ -145,12 +147,12 @@ async def test_stats_and_listings(app, client):
     await drain(app)
 
     stats = (await client.get("/stats")).json()
-    assert stats["counts"][WHITELISTED] == 2
-    assert stats["total_rows"] == 2
+    assert stats["counts"][WHITELISTED] == 1
+    assert stats["total_rows"] == 1
     assert "load" in stats
 
     whitelist = (await client.get("/whitelist")).json()
-    assert len(whitelist["numbers"]) == 2
+    assert len(whitelist["numbers"]) == 1
 
     assert (await client.get("/pending")).json()["numbers"] == []
     assert (await client.get("/failed")).json()["numbers"] == []

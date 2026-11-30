@@ -34,9 +34,8 @@ async def generate(
 
     load.note_request(1)
     try:
-        # The DNIS is checked like any other number, but only queued if never seen before:
-        # an existing verdict (whitelisted/excluded/failed) is never reset.
-        await registry.numbers.enqueue_if_new(national)
+        # Only the generated caller ID (ANI) is checked. The DNIS from ``cid`` is used solely
+        # to bias generation and is never enqueued.
         number, _outcome = await generator.resolve(national, registry.numbers, max_attempts)
         return number
     except NoUsableNumber:

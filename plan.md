@@ -13,11 +13,11 @@ A single FastAPI service with two lanes that share one process and one database.
 
 **Request lane (high priority)** — `GET /generate?cid=…`
 
-1. Normalize the caller's `cid` (strip non-digits, drop a leading `1`, require 10 digits).
-2. **Queue the DNIS itself** via `enqueue_if_new` — it is checked like any other number, but only
-   added if it has never been seen before. An existing whitelist/excludelist/pending/checking row
-   keeps its status and is not reset.
-3. Generate a candidate number, biased to the state of the caller's area code.
+1. Normalize the dialed number `cid` (the **DNIS**): strip non-digits, drop a leading `1`,
+   require 10 digits.
+2. The DNIS is used **only** to pick the area code for generation — it is never enqueued or
+   checked.
+3. Generate a candidate number (the **ANI / caller ID**), biased to the state of that area code.
 4. Look the candidate up in the registry:
 
    | Registry state | Action |
@@ -28,8 +28,8 @@ A single FastAPI service with two lanes that share one process and one database.
 
 5. Return the 11-digit number as plain text.
 
-So a single request can enqueue **two** numbers: the DNIS and the generated number. Both then
-flow through the same background lane and the same reputation rules.
+Only the generated caller ID (ANI) is enqueued — the DNIS never enters the registry. This keeps
+queue growth at one number per request instead of two.
 
 **Background lane (low priority)** — a single async worker
 
@@ -591,14 +591,11 @@ whitelisted entry, so `/generate` returns `"new"` nearly every time. That is the
 consequence of the always-generate-first policy you chose; a whitelist-first or "pick from
 whitelist" policy is a change to `Generator.resolve()` alone, not an architectural change.
 
-**The DNIS is queued but does not influence serving.** It is enqueued before generation and
-checked like any other number, but it is not part of the candidate/exclusion decision for the
-returned number. A DNIS that comes back `Negative` goes to the excludelist and is never re-checked;
-subsequent requests with that same `cid` still generate and return a number as usual.
+**The DNIS is not checked.** `cid` is the dialed number (DNIS); it only selects the generation
+area code and is never written to the registry. Only the generated caller ID (ANI) is enqueued.
 
-**Two numbers per request.** Each `/generate` call can enqueue the DNIS plus the generated
-number, so queue growth tracks request volume roughly 2×. `enqueue_if_new` keeps repeat callers
-and repeat numbers from inflating it.
+**One number per request.** Each `/generate` call enqueues only the generated caller ID (ANI), so
+queue growth tracks request volume. `enqueue_if_new` keeps repeat numbers from inflating it.
 
 **Transient errors are retried, not judged.** RoboKiller timeouts, blocks, and parse failures
 leave a number `pending` with exponential backoff up to 6 hours. Only a genuine verdict moves a
@@ -675,6 +672,10 @@ Tests grew from 47 to 64 in this pass, then to 87 after the package refactor.
 number. Both go through the same checker and the same whitelist/excludelist rules. The DNIS is
 added only if it has never been seen (`enqueue_if_new`), so an existing verdict is never reset.
 Implemented in `callerid/app.py` with three new integration tests in `tests/test_app.py`.
+
+**DNIS is no longer checked (supersedes the entry above).** `cid` is the DNIS (dialed number) and
+is now used only to select the generation area code; only the generated caller ID (ANI) is
+enqueued for checking. This removes the second enqueue per request and saves scrape capacity.
 
 ---
 

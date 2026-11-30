@@ -21,6 +21,7 @@ ENV_FILE="${ENV_FILE:-/etc/callerid-api.env}"
 DOMAIN="${DOMAIN:-cidapi.autovoiceintegration.com}"
 APP_PORT="${APP_PORT:-5002}"
 AUTH_REQUIRED="${AUTH_REQUIRED:-false}"
+RATE_LIMIT_ENABLED="${RATE_LIMIT_ENABLED:-false}"
 SKIP_TLS="${SKIP_TLS:-0}"
 
 log() { printf '\n==> %s\n' "$*"; }
@@ -82,7 +83,7 @@ CID_API_KEY_REQUIRED=${AUTH_REQUIRED}
 CID_API_KEYS=${API_KEY}
 
 # Rate limiting
-CID_RATE_LIMIT_ENABLED=true
+CID_RATE_LIMIT_ENABLED=${RATE_LIMIT_ENABLED}
 CID_RATE_LIMIT_RPS=10
 CID_RATE_LIMIT_BURST=20
 
@@ -150,9 +151,18 @@ mkdir -p /etc/nginx/snippets
     echo "real_ip_header CF-Connecting-IP;"
 } > /etc/nginx/snippets/cloudflare-realip.conf
 
+if [[ "$RATE_LIMIT_ENABLED" == "true" ]]; then
+    LIMIT_ZONE="limit_req_zone \$binary_remote_addr zone=${SERVICE_NAME}:10m rate=20r/s;"
+    LIMIT_REQ="        limit_req zone=${SERVICE_NAME} burst=40 nodelay;
+        limit_req_status 429;"
+else
+    LIMIT_ZONE="# rate limiting disabled (RATE_LIMIT_ENABLED=false)"
+    LIMIT_REQ="# rate limiting disabled (RATE_LIMIT_ENABLED=false)"
+fi
+
 cat > "/etc/nginx/sites-available/${SERVICE_NAME}" <<EOF
 # CallerID_API reverse proxy for ${DOMAIN}
-limit_req_zone \$binary_remote_addr zone=${SERVICE_NAME}:10m rate=20r/s;
+${LIMIT_ZONE}
 
 server {
     listen 80;
@@ -179,8 +189,7 @@ server {
     }
 
     location / {
-        limit_req zone=${SERVICE_NAME} burst=40 nodelay;
-        limit_req_status 429;
+${LIMIT_REQ}
 
         proxy_pass http://127.0.0.1:${APP_PORT};
         proxy_http_version 1.1;
