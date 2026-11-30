@@ -1,4 +1,4 @@
-"""End-to-end test of the HTTP surface with a stubbed scraper."""
+"""Integration tests for the HTTP surface."""
 
 from __future__ import annotations
 
@@ -6,136 +6,157 @@ import pytest
 from httpx import ASGITransport, AsyncClient
 
 from callerid.app import AppState, create_app
-from callerid.storage import STATUS_EXCLUDED, STATUS_PENDING, STATUS_WHITELISTED
+from callerid.models import ScrapeResult
+from callerid.statuses import EXCLUDED, PENDING, WHITELISTED
 
 
-class StubScraper:
-    """Mimics did_intel.RoboKillerScraper for the subset we use."""
+@pytest.fixture(autouse=True)
+def stub_scraper(monkeypatch):
+    """Replace the real scraper so tests never touch the network."""
 
-    def __init__(self, config=None) -> None:
-        self.config = config or {}
-
-    async def start(self) -> None:
+    async def start(self):
         return None
 
-    async def close(self) -> None:
+    async def close(self):
         return None
 
-    async def scrape_async(self, numbers):
-        return [
-            {"phone_number": n, "reputation": "Positive", "robokiller_status": "Allowed"}
-            for n in numbers
-        ]
+    async def check(self, numbers):
+        return {n: ScrapeResult(phone_number=n, reputation="Positive") for n in numbers}
+
+    monkeypatch.setattr("callerid.checking.scraper.ScraperAdapter.start", start)
+    monkeypatch.setattr("callerid.checking.scraper.ScraperAdapter.close", close)
+    monkeypatch.setattr("callerid.checking.scraper.ScraperAdapter.check", check)
 
 
 @pytest.fixture
 async def app(settings):
-    import callerid.app as app_module
-
-    app = create_app(settings)
-    original = app_module._load_scraper_class
-    app_module._load_scraper_class = lambda src: StubScraper
-    # ASGITransport does not run lifespan events, so drive startup/shutdown directly.
-    await app.state.callerid.startup()
+    instance = create_app(settings)
+    # ASGITransport does not run lifespan events, so drive them directly.
+    await instance.state.callerid.startup()
     try:
-        yield app
+        yield instance
     finally:
-        await app.state.callerid.shutdown()
-        app_module._load_scraper_class = original
+        await instance.state.callerid.shutdown()
 
 
-async def test_health(app):
-    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
-        response = await client.get("/health")
+@pytest.fixture
+async def client(app):
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as c:
+        yield c
+
+
+async def drain(app):
+    state: AppState = app.state.callerid
+    for _ in range(50):
+        rows = await state.registry.queue.claim_batch(50)
+        if not rows:
+            return
+        await state.worker._check_and_file(rows)
+
+
+# -- basics ------------------------------------------------------------------
+
+
+async def test_health(client):
+    response = await client.get("/health")
     assert response.status_code == 200
     assert response.text == "OK"
 
 
-async def test_generate_returns_number_and_enqueues(app):
-    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
-        response = await client.get("/generate", params={"cid": "19138452432"})
-        assert response.status_code == 200
-        number = response.text
-        assert number.startswith("1") and len(number) == 11
-
-        await _settle_client(app)
-        stats = (await client.get("/stats")).json()
-        assert stats["counts"][STATUS_PENDING] + stats["counts"][STATUS_WHITELISTED] >= 1
+async def test_health_reports_unhealthy_when_db_closed(app, client):
+    await app.state.callerid.registry.close()
+    response = await client.get("/health")
+    assert response.status_code == 503
+    assert response.text == "UNHEALTHY"
 
 
-async def test_generate_rejects_invalid_cid(app):
-    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
-        response = await client.get("/generate", params={"cid": "123"})
+async def test_generate_returns_dialable_number(client):
+    response = await client.get("/generate", params={"cid": "19138452432"})
+    assert response.status_code == 200
+    assert response.text.startswith("1")
+    assert len(response.text) == 11
+
+
+async def test_generate_rejects_invalid_cid(client):
+    response = await client.get("/generate", params={"cid": "123"})
     assert response.status_code == 400
 
 
-async def test_generate_enqueues_dnis_and_generated_number(app):
-    state: AppState = app.state.callerid
-    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
-        response = await client.get("/generate", params={"cid": "19138452432"})
-        assert response.status_code == 200
-        generated = response.text[1:]
-
-    # The DNIS itself (without the leading 1) must be queued alongside the generated number.
-    assert await state.storage.get_status("9138452432") == STATUS_PENDING
-    assert await state.storage.get_status(generated) == STATUS_PENDING
-    counts = await state.storage.counts()
-    assert counts[STATUS_PENDING] == 2
+async def test_docs_are_disabled(client):
+    for path in ("/docs", "/redoc", "/openapi.json"):
+        assert (await client.get(path)).status_code == 404, path
 
 
-async def test_dnis_not_requeued_when_already_known(app):
-    state: AppState = app.state.callerid
-    await state.storage.enqueue_if_new("9138452432")
-    await state.storage.mark_whitelisted("9138452432", {"reputation": "Positive"})
-
-    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
-        response = await client.get("/generate", params={"cid": "9138452432"})
-        assert response.status_code == 200
-
-    # Pre-existing whitelisted DNIS keeps its status instead of being reset to pending.
-    assert await state.storage.get_status("9138452432") == STATUS_WHITELISTED
+# -- DNIS behavior -----------------------------------------------------------
 
 
-async def test_dnis_checked_like_any_number(app):
-    """A DNIS that fails reputation ends up excluded, same as a generated number."""
-    state: AppState = app.state.callerid
-    state.scraper.scrape_async = _negative_scraper  # type: ignore[assignment]
+async def test_generate_enqueues_dnis_and_generated_number(app, client):
+    response = await client.get("/generate", params={"cid": "19138452432"})
+    generated = response.text[1:]
 
-    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
-        await client.get("/generate", params={"cid": "9138452432"})
-
-    rows = await state.storage.claim_batch(10)
-    await state.worker._process(rows)
-
-    assert await state.storage.get_status("9138452432") == STATUS_EXCLUDED
+    registry = app.state.callerid.registry
+    assert await registry.numbers.get_status("9138452432") == PENDING
+    assert await registry.numbers.get_status(generated) == PENDING
+    assert (await registry.reports.counts())[PENDING] == 2
 
 
-async def _negative_scraper(numbers):
-    return [
-        {"phone_number": n, "reputation": "Negative", "robokiller_status": "Blocked"}
-        for n in numbers
-    ]
+async def test_known_dnis_is_not_requeued(app, client):
+    registry = app.state.callerid.registry
+    await registry.numbers.enqueue_if_new("9138452432")
+    await registry.numbers.save_verdict(
+        "9138452432", WHITELISTED, ScrapeResult(phone_number="9138452432", reputation="Positive")
+    )
+
+    response = await client.get("/generate", params={"cid": "9138452432"})
+    assert response.status_code == 200
+    assert await registry.numbers.get_status("9138452432") == WHITELISTED
 
 
-async def test_worker_promotes_pending_to_whitelist(app):
-    state: AppState = app.state.callerid
-    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
-        await client.get("/generate", params={"cid": "9138452432"})
-
-    rows = await state.storage.claim_batch(10)
-    await state.worker._process(rows)
-
-    counts = await state.storage.counts()
-    assert counts[STATUS_WHITELISTED] >= 1
+# -- worker -----------------------------------------------------------------
 
 
-async def _settle_client(app) -> None:
-    # Give the lifespan-started tasks a moment to observe the new row.
-    import asyncio
+async def test_worker_promotes_pending_to_whitelisted(app, client):
+    await client.get("/generate", params={"cid": "9138452432"})
+    await drain(app)
 
-    for _ in range(50):
-        state: AppState = app.state.callerid
-        counts = await state.storage.counts()
-        if sum(counts.values()) >= 1:
-            return
-        await asyncio.sleep(0.01)
+    counts = await app.state.callerid.registry.reports.counts()
+    assert counts[WHITELISTED] == 2
+    assert counts[PENDING] == 0
+
+
+async def test_negative_dnis_is_excluded(app, client, monkeypatch):
+    async def negative(self, numbers):
+        return {n: ScrapeResult(phone_number=n, reputation="Negative") for n in numbers}
+
+    monkeypatch.setattr("callerid.checking.scraper.ScraperAdapter.check", negative)
+
+    await client.get("/generate", params={"cid": "9138452432"})
+    await drain(app)
+
+    registry = app.state.callerid.registry
+    assert await registry.numbers.get_status("9138452432") == EXCLUDED
+
+
+# -- inspection endpoints ----------------------------------------------------
+
+
+async def test_stats_and_listings(app, client):
+    await client.get("/generate", params={"cid": "9138452432"})
+    await drain(app)
+
+    stats = (await client.get("/stats")).json()
+    assert stats["counts"][WHITELISTED] == 2
+    assert stats["total_rows"] == 2
+    assert "load" in stats
+
+    whitelist = (await client.get("/whitelist")).json()
+    assert len(whitelist["numbers"]) == 2
+
+    assert (await client.get("/pending")).json()["numbers"] == []
+    assert (await client.get("/failed")).json()["numbers"] == []
+    assert (await client.get("/excludelist")).json()["numbers"] == []
+
+
+async def test_listing_rejects_out_of_range_limit(client):
+    assert (await client.get("/whitelist", params={"limit": 0})).status_code == 422
+    assert (await client.get("/whitelist", params={"limit": 501})).status_code == 422

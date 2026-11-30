@@ -1,0 +1,47 @@
+[Unit]
+Description=CallerID_API (number generation + load-aware reputation checker)
+Documentation=file:/opt/callerid-api/plan.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=callerid
+Group=callerid
+WorkingDirectory=/opt/callerid-api
+EnvironmentFile=/etc/callerid-api.env
+
+# Single worker is REQUIRED: the background worker task and the in-memory CPU
+# state assume one process.
+ExecStart=/opt/callerid-api/venv/bin/python -m callerid.app
+
+Restart=always
+RestartSec=5
+# Give the worker time to finish an in-flight batch and close SQLite cleanly.
+KillSignal=SIGTERM
+TimeoutStopSec=30
+
+# --- Hardening --------------------------------------------------------------
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+RestrictNamespaces=true
+LockPersonality=true
+MemoryDenyWriteExecute=false
+# The only writable path the service needs (SQLite database + WAL files).
+ReadWritePaths=/var/lib/callerid-api
+ReadOnlyPaths=/opt/callerid-api
+
+# --- Logging ----------------------------------------------------------------
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=callerid-api
+
+[Install]
+WantedBy=multi-user.target

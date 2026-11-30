@@ -36,6 +36,20 @@ def _env_float(name: str, default: float) -> float:
         raise ValueError(f"{name} must be a number, got {raw!r}") from exc
 
 
+def _env_bool(name: str, default: bool) -> bool:
+    raw = os.environ.get(name)
+    if not raw:
+        return default
+    return raw.strip().lower() in ("1", "true", "yes", "on")
+
+
+def _env_list(name: str, default: list[str] | None = None) -> list[str]:
+    raw = os.environ.get(name)
+    if not raw:
+        return list(default or [])
+    return [item.strip() for item in raw.split(",") if item.strip()]
+
+
 @dataclass(frozen=True)
 class Settings:
     csv_path: Path
@@ -44,6 +58,19 @@ class Settings:
 
     host: str
     port: int
+
+    # Authentication
+    api_key_required: bool
+    allowed_api_keys: tuple[str, ...]
+
+    # Rate limiting (per client IP, token bucket)
+    rate_limit_enabled: bool
+    rate_limit_rps: float
+    rate_limit_burst: int
+
+    # Retention
+    retention_enabled: bool
+    excluded_retention_days: float
 
     batch_size: int
     idle_seconds: float
@@ -60,6 +87,7 @@ class Settings:
     rck_concurrency: int
 
     stale_claim_seconds: float
+    maintenance_interval_seconds: float
 
     def __post_init__(self) -> None:
         if not self.cpu_low < self.cpu_high:
@@ -68,6 +96,19 @@ class Settings:
             raise ValueError("batch_size must be between 1 and 500")
         if self.max_generate_attempts < 1:
             raise ValueError("max_generate_attempts must be at least 1")
+        if self.max_retries < 1:
+            raise ValueError("max_retries must be at least 1")
+        if self.api_key_required and not self.allowed_api_keys:
+            raise ValueError(
+                "api_key_required is enabled but no keys are configured "
+                "(set CID_API_KEYS=key1,key2)"
+            )
+        if self.rate_limit_rps <= 0:
+            raise ValueError("rate_limit_rps must be positive")
+        if self.rate_limit_burst < 1:
+            raise ValueError("rate_limit_burst must be at least 1")
+        if self.excluded_retention_days < 0:
+            raise ValueError("excluded_retention_days must not be negative")
 
 
 def load_settings() -> Settings:
@@ -76,8 +117,15 @@ def load_settings() -> Settings:
         csv_path=Path(_env_str("CID_CSV_PATH", str(PACKAGE_ROOT / "data" / "filtered_providers.csv"))),
         db_path=Path(_env_str("CID_DB_PATH", str(PACKAGE_ROOT / "data" / "callerid.db"))),
         didrc_src=Path(_env_str("CID_DIDRC_SRC", str(VENDOR_DIR))),
-        host=_env_str("CID_HOST", "0.0.0.0"),
+        host=_env_str("CID_HOST", "127.0.0.1"),
         port=_env_int("CID_PORT", 5002),
+        api_key_required=_env_bool("CID_API_KEY_REQUIRED", False),
+        allowed_api_keys=tuple(_env_list("CID_API_KEYS")),
+        rate_limit_enabled=_env_bool("CID_RATE_LIMIT_ENABLED", True),
+        rate_limit_rps=_env_float("CID_RATE_LIMIT_RPS", 10.0),
+        rate_limit_burst=_env_int("CID_RATE_LIMIT_BURST", 20),
+        retention_enabled=_env_bool("CID_RETENTION_ENABLED", True),
+        excluded_retention_days=_env_float("CID_EXCLUDED_RETENTION_DAYS", 30.0),
         batch_size=_env_int("CID_BATCH_SIZE", 100),
         idle_seconds=_env_float("CID_IDLE_SECONDS", 5.0),
         cpu_high=_env_float("CID_CPU_HIGH", 70.0),
@@ -90,4 +138,5 @@ def load_settings() -> Settings:
         rck_rps=_env_float("CID_RCK_RPS", 5.0),
         rck_concurrency=_env_int("CID_RCK_CONCURRENCY", 30),
         stale_claim_seconds=_env_float("CID_STALE_CLAIM_SECONDS", 900.0),
+        maintenance_interval_seconds=_env_float("CID_MAINTENANCE_INTERVAL_SECONDS", 300.0),
     )
