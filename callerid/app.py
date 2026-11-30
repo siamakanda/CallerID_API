@@ -1,90 +1,96 @@
-"""FastAPI application: high-priority ``/generate`` plus a load-aware background checker."""
+"""Composition root.
+
+Everything here is wiring: build the components, start and stop them with the application's
+lifespan, and mount the routers. Business logic lives in the other packages.
+"""
 
 from __future__ import annotations
 
 import asyncio
 import contextlib
 import logging
-import sys
 import time
 from contextlib import asynccontextmanager
-from pathlib import Path
-from typing import Any
 
-from fastapi import FastAPI, HTTPException, Query
-from fastapi.responses import PlainTextResponse
+from fastapi import FastAPI
 
-from callerid.checker import CheckWorker
-from callerid.generator import Generator, InvalidCid, NoUsableNumber, normalize_cid
+from callerid.checking.maintenance import Maintenance
+from callerid.checking.scraper import ScraperAdapter
+from callerid.checking.worker import CheckWorker
+from callerid.db.registry import Registry
+from callerid.generation.provider_table import ProviderTable
+from callerid.generation.service import GenerationService
+from callerid.http.middleware import RateLimitMiddleware
+from callerid.http.ratelimit import TokenBucketRateLimiter
+from callerid.http import routes_generate, routes_inspect
 from callerid.loadmonitor import LoadMonitor
+from callerid.logging_config import configure_logging
 from callerid.settings import Settings, load_settings
-from callerid.storage import (
-    STATUS_EXCLUDED,
-    STATUS_PENDING,
-    STATUS_WHITELISTED,
-    Storage,
-)
 
+configure_logging()
 logger = logging.getLogger("callerid.app")
 
 
-def _load_scraper_class(src: Path) -> type:
-    src_path = str(src)
-    if src_path not in sys.path:
-        sys.path.insert(0, src_path)
-    from did_intel.scraper import RoboKillerScraper
-
-    return RoboKillerScraper
-
-
 class AppState:
+    """The graph of long-lived objects, reachable from ``request.app.state.callerid``."""
+
     def __init__(self, settings: Settings) -> None:
         self.settings = settings
-        self.storage = Storage(settings.db_path)
-        self.generator = Generator(settings.csv_path)
+        self.registry = Registry(settings.db_path)
+        self.table = ProviderTable(settings.csv_path)
+        self.generator = GenerationService(self.table)
         self.load = LoadMonitor(
             settings.cpu_high, settings.cpu_low, settings.cpu_sample_seconds
         )
-        self.scraper: Any | None = None
+        self.rate_limiter = TokenBucketRateLimiter(
+            settings.rate_limit_rps, settings.rate_limit_burst
+        )
+        self.scraper = ScraperAdapter(settings)
         self.worker: CheckWorker | None = None
-        self.tasks: list[asyncio.Task] = []
+        self._tasks: list[asyncio.Task] = []
 
     async def startup(self) -> None:
         settings = self.settings
-        await self.storage.init()
-        await self.storage.recover_stale_claims(
+        await self.registry.open()
+
+        recovered = await self.registry.queue.recover_stale(
             cutoff=time.time() - settings.stale_claim_seconds
         )
+        if recovered:
+            logger.warning("Recovered %d stale 'checking' rows at startup", recovered)
 
-        scraper_cls = _load_scraper_class(settings.didrc_src)
-        self.scraper = scraper_cls(
-            {
-                "requests_per_second": settings.rck_rps,
-                "concurrent_requests": settings.rck_concurrency,
-            }
-        )
         await self.scraper.start()
-
-        self.worker = CheckWorker(self.storage, self.scraper, self.load, settings)
-        self.tasks = [
+        self.worker = CheckWorker(
+            self.registry,
+            self.scraper,
+            self.load,
+            settings,
+            Maintenance(self.registry, settings),
+        )
+        self._tasks = [
             asyncio.create_task(self.load.run(), name="load-monitor"),
             asyncio.create_task(self.worker.run(), name="check-worker"),
         ]
+
+        if not settings.api_key_required:
+            logger.warning(
+                "API key authentication is DISABLED (set CID_API_KEY_REQUIRED=true and "
+                "CID_API_KEYS=... before exposing this service publicly)"
+            )
 
     async def shutdown(self) -> None:
         self.load.stop()
         if self.worker is not None:
             self.worker.stop()
-        for task in self.tasks:
+        for task in self._tasks:
             task.cancel()
-        for task in self.tasks:
+        for task in self._tasks:
             with contextlib.suppress(asyncio.CancelledError, Exception):
                 await task
-        self.tasks = []
-        if self.scraper is not None:
-            with contextlib.suppress(Exception):
-                await self.scraper.close()
-        await self.storage.close()
+        self._tasks = []
+        with contextlib.suppress(Exception):
+            await self.scraper.close()
+        await self.registry.close()
 
 
 def create_app(settings: Settings | None = None) -> FastAPI:
@@ -95,75 +101,31 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     async def lifespan(app: FastAPI):
         await state.startup()
         logger.info(
-            "CallerID_API ready on %s:%s (db=%s)", resolved.host, resolved.port, resolved.db_path
+            "CallerID_API ready on %s:%s (db=%s, auth=%s, rate_limit=%s)",
+            resolved.host,
+            resolved.port,
+            resolved.db_path,
+            "on" if resolved.api_key_required else "off",
+            "on" if resolved.rate_limit_enabled else "off",
         )
         try:
             yield
         finally:
             await state.shutdown()
 
-    app = FastAPI(title="CallerID_API", version="1.0.0", lifespan=lifespan)
+    app = FastAPI(
+        title="CallerID_API",
+        version="1.0.0",
+        lifespan=lifespan,
+        # Interactive docs expose the whole schema; keep them off in production.
+        docs_url=None,
+        redoc_url=None,
+        openapi_url=None,
+    )
     app.state.callerid = state
-
-    @app.get("/generate", response_class=PlainTextResponse)
-    async def generate(cid: str) -> str:
-        try:
-            cid10 = normalize_cid(cid)
-        except InvalidCid:
-            raise HTTPException(status_code=400, detail="Invalid CID")
-
-        state.load.note_request(1)
-        try:
-            # The DNIS is checked like any other number: only enqueued if it has never
-            # been seen. Existing whitelist/excludelist/pending rows are left untouched.
-            await state.storage.enqueue_if_new(cid10)
-            number, _outcome = await state.generator.resolve(
-                cid10, state.storage, resolved.max_generate_attempts
-            )
-            return number
-        except NoUsableNumber:
-            raise HTTPException(status_code=503, detail="No usable number available")
-        finally:
-            state.load.note_request(-1)
-
-    @app.get("/health", response_class=PlainTextResponse)
-    async def health() -> str:
-        return "OK"
-
-    @app.get("/stats")
-    async def stats() -> dict[str, Any]:
-        return {
-            "counts": await state.storage.counts(),
-            "load": state.load.snapshot(),
-        }
-
-    @app.get("/whitelist")
-    async def whitelist(
-        limit: int = Query(100, ge=1, le=500),
-        offset: int = Query(0, ge=0),
-    ) -> dict[str, Any]:
-        return {
-            "numbers": await state.storage.list_by_status(STATUS_WHITELISTED, limit, offset)
-        }
-
-    @app.get("/excludelist")
-    async def excludelist(
-        limit: int = Query(100, ge=1, le=500),
-        offset: int = Query(0, ge=0),
-    ) -> dict[str, Any]:
-        return {
-            "numbers": await state.storage.list_by_status(STATUS_EXCLUDED, limit, offset)
-        }
-
-    @app.get("/pending")
-    async def pending(
-        limit: int = Query(100, ge=1, le=500),
-        offset: int = Query(0, ge=0),
-    ) -> dict[str, Any]:
-        return {
-            "numbers": await state.storage.list_by_status(STATUS_PENDING, limit, offset)
-        }
-
+    app.add_middleware(RateLimitMiddleware)
+    app.include_router(routes_generate.router)
+    app.include_router(routes_inspect.router)
     return app
 
 
@@ -174,16 +136,14 @@ def main() -> None:
     import uvicorn
 
     settings = load_settings()
-    logging.basicConfig(
-        level=logging.INFO,
-        format="%(asctime)s  %(levelname)-8s  %(name)s  %(message)s",
-    )
     uvicorn.run(
         "callerid.app:app",
         host=settings.host,
         port=settings.port,
         workers=1,
         log_level="info",
+        # Trust proxy headers only when sitting behind nginx on the same host.
+        proxy_headers=settings.host == "127.0.0.1",
     )
 
 

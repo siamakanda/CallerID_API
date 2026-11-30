@@ -1,0 +1,148 @@
+"""The background worker.
+
+Two responsibilities, deliberately separated:
+
+* :meth:`BatchProcessor.process` decides what happens to one batch — pure decision logic, no
+  scheduling.
+* :class:`CheckWorker` owns the loop — pacing, pausing, error containment, maintenance.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import time
+from typing import Protocol
+
+from callerid.checking.classification import classify
+from callerid.checking.maintenance import Maintenance
+from callerid.checking.retry import RetryPolicy
+from callerid.db.registry import Registry
+from callerid.loadmonitor import LoadMonitor
+from callerid.models import PendingNumber, ScrapeResult
+from callerid.settings import Settings
+from callerid.statuses import EXCLUDED, WHITELISTED
+
+logger = logging.getLogger(__name__)
+
+
+class BatchChecker(Protocol):
+    async def check(self, numbers: list[str]) -> dict[str, ScrapeResult]: ...  # pragma: no cover
+
+
+class BatchProcessor:
+    """Files the results of one scrape batch."""
+
+    def __init__(self, registry: Registry, retry: RetryPolicy) -> None:
+        self.registry = registry
+        self.retry = retry
+
+    async def process(self, rows: list[PendingNumber], results: dict[str, ScrapeResult]) -> None:
+        for row in rows:
+            try:
+                await self._file(row, results.get(row.phone_number))
+            except Exception:
+                # One bad row must never abandon the rest of the batch in ``checking``.
+                logger.exception("Failed to file result for %s", row.phone_number)
+                await self.defer(row, "internal error filing result")
+
+    async def _file(self, row: PendingNumber, result: ScrapeResult | None) -> None:
+        if result is None:
+            await self.defer(row, "no result returned")
+            return
+
+        decision = classify(result.reputation)
+        if decision == "whitelist":
+            await self.registry.numbers.save_verdict(row.phone_number, WHITELISTED, result)
+        elif decision == "exclude":
+            await self.registry.numbers.save_verdict(row.phone_number, EXCLUDED, result)
+        else:
+            await self.defer(row, result.reputation or "unknown")
+
+    async def defer(self, row: PendingNumber, error: str) -> None:
+        attempts = row.attempts + 1
+
+        if self.retry.exhausted(attempts):
+            await self.registry.numbers.mark_failed(row.phone_number, error, attempts)
+            logger.warning(
+                "Giving up on %s after %d attempts (last error: %s)",
+                row.phone_number,
+                attempts,
+                error,
+            )
+            return
+
+        next_at = time.time() + self.retry.delay_seconds(attempts)
+        await self.registry.queue.defer(
+            row.phone_number, error=error, attempts=attempts, next_at=next_at
+        )
+
+
+class CheckWorker:
+    def __init__(
+        self,
+        registry: Registry,
+        checker: BatchChecker,
+        load: LoadMonitor,
+        settings: Settings,
+        maintenance: Maintenance | None = None,
+    ) -> None:
+        self.registry = registry
+        self.checker = checker
+        self.load = load
+        self.settings = settings
+        self.maintenance = maintenance or Maintenance(registry, settings)
+        self.processor = BatchProcessor(
+            registry,
+            RetryPolicy(
+                max_attempts=settings.max_retries,
+                base_seconds=settings.backoff_base_seconds,
+                cap_seconds=settings.backoff_cap_seconds,
+            ),
+        )
+        self._stop = asyncio.Event()
+
+    def stop(self) -> None:
+        self._stop.set()
+
+    async def _sleep(self, seconds: float) -> None:
+        try:
+            await asyncio.wait_for(self._stop.wait(), timeout=seconds)
+        except asyncio.TimeoutError:
+            pass
+
+    async def run(self) -> None:
+        logger.info("Background checker started")
+        while not self._stop.is_set():
+            try:
+                await self.maintenance.run_if_due()
+
+                if self.load.should_pause():
+                    await self._sleep(self.settings.idle_seconds)
+                    continue
+
+                rows = await self.registry.queue.claim_batch(self.settings.batch_size)
+                if not rows:
+                    await self._sleep(self.settings.idle_seconds)
+                    continue
+
+                await self._check_and_file(rows)
+
+            except asyncio.CancelledError:
+                logger.info("Background checker cancelled")
+                raise
+            except Exception:
+                logger.exception("Worker iteration failed; continuing")
+                await self._sleep(self.settings.idle_seconds + 1)
+
+    async def _check_and_file(self, rows: list[PendingNumber]) -> None:
+        numbers = [row.phone_number for row in rows]
+        try:
+            results = await self.checker.check(numbers)
+        except Exception as exc:
+            logger.warning("Scrape batch failed for %d numbers: %s", len(numbers), exc)
+            for row in rows:
+                await self.processor.defer(row, f"scrape failed: {exc}")
+            return
+
+        await self.processor.process(rows, results)

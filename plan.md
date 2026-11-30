@@ -48,29 +48,62 @@ only consume spare capacity.
 ```
 CallerID_API/
 ├─ plan.md                      this document
-├─ requirements.txt             runtime + test dependencies
 ├─ pytest.ini                   asyncio_mode=auto, testpaths=tests
-├─ run.bat / run.sh             launchers (single worker by design)
+├─ run.bat / run.sh             dev launchers (single worker by design)
 ├─ callerid/                    the application package
-│  ├─ __init__.py
+│  ├─ app.py                    composition root: build, lifespan, mount routers
 │  ├─ settings.py               env-driven configuration (CID_* variables)
-│  ├─ generator.py              CSV table + CID normalization + serving policy
-│  ├─ storage.py                SQLite registry: queue, whitelist, excludelist
+│  ├─ phone.py                  normalization (national 10-digit / dialable 11-digit)
+│  ├─ statuses.py               lifecycle state constants
+│  ├─ models.py                 ScrapeResult, PendingNumber
 │  ├─ loadmonitor.py            CPU hysteresis + in-flight counter
-│  ├─ checker.py                background worker + result classification
-│  ├─ app.py                    FastAPI app, routes, lifespan
+│  ├─ logging_config.py         import-time logging setup
+│  ├─ db/
+│  │  ├─ database.py            connection, schema, write lock
+│  │  ├─ numbers.py             lookups, enqueue, verdict filing
+│  │  ├─ queue.py               claim / defer / recover
+│  │  ├─ reports.py             counts, listings, retention, ping
+│  │  └─ registry.py            facade over the four repositories
+│  ├─ generation/
+│  │  ├─ provider_table.py      CSV load, area-code → state, random row
+│  │  └─ service.py             serving policy (resolve)
+│  ├─ checking/
+│  │  ├─ scraper.py             DIDRepChecker adapter (dicts → ScrapeResult)
+│  │  ├─ classification.py      reputation → decision (pure)
+│  │  ├─ retry.py               RetryPolicy: budget + backoff
+│  │  ├─ worker.py              BatchProcessor + CheckWorker loop
+│  │  └─ maintenance.py         stale-claim recovery + retention
+│  ├─ http/
+│  │  ├─ auth.py                X-API-Key dependency
+│  │  ├─ ratelimit.py           token bucket
+│  │  ├─ middleware.py          rate-limit middleware
+│  │  ├─ deps.py                typed FastAPI dependencies
+│  │  ├─ routes_generate.py     /generate, /health
+│  │  └─ routes_inspect.py      /stats and the list endpoints
 │  └─ data/
-│     └─ filtered_providers.csv NPA/NXX/Thousands/State/OCN table (copied from didapi)
+│     └─ filtered_providers.csv NPA/NXX/Thousands/State/OCN table
 ├─ tests/
-│  ├─ conftest.py               shared Settings fixture (tiny CSV + temp DB)
-│  ├─ test_generator.py         22 cases
-│  ├─ test_storage.py           8 cases
-│  ├─ test_checker.py           12 cases
-│  └─ test_app.py               7 integration cases
+│  ├─ conftest.py               Settings factory (tiny CSV + temp DB)
+│  ├─ test_generator.py         normalization, provider table, serving policy
+│  ├─ test_storage.py           registry repositories
+│  ├─ test_checker.py           classification, retry, processor, worker, maintenance
+│  ├─ test_app.py               HTTP integration
+│  └─ test_security.py          auth and rate limiting
+├─ deploy/
+│  ├─ README.md                 VPS runbook
+│  ├─ install.sh                provision script
+│  ├─ callerid-api.service      hardened systemd unit
+│  ├─ callerid-api.env.example  environment template
+│  ├─ nginx-callerid-api.conf   TLS reverse proxy
+│  └─ backup.sh                 consistent SQLite backup + rotation
 ├─ vendor/
 │  └─ did_intel/                vendored DIDRepChecker engine (scraper/cache/utils)
+├─ requirements.txt             pinned runtime dependencies
+├─ requirements-dev.txt         pinned test dependencies
 └─ .gitignore
 ```
+
+Run tests with `pip install -r requirements-dev.txt && python -m pytest tests -q`.
 
 The repository is self-contained: `vendor/did_intel` holds the four modules this app uses from
 DIDRepChecker, so `pip install -r requirements.txt` plus `python -m callerid.app` is sufficient.
@@ -159,13 +192,21 @@ happens in `__post_init__`: `cpu_low < cpu_high`, `1 ≤ batch_size ≤ 500`,
 | `CID_CSV_PATH` | `callerid/data/filtered_providers.csv` | NPA/NXX source table |
 | `CID_DB_PATH` | `callerid/data/callerid.db` | registry database |
 | `CID_DIDRC_SRC` | `vendor` | added to `sys.path` so `did_intel` imports |
-| `CID_HOST` / `CID_PORT` | `0.0.0.0` / `5002` | uvicorn bind (5002 matches the old didapi) |
+| `CID_HOST` / `CID_PORT` | `127.0.0.1` / `5002` | uvicorn bind; loopback by default, nginx proxies |
+| `CID_API_KEY_REQUIRED` | `false` | enforce `X-API-Key` (set `true` in production) |
+| `CID_API_KEYS` | *(empty)* | comma-separated accepted keys |
+| `CID_RATE_LIMIT_ENABLED` | `true` | per-IP token bucket |
+| `CID_RATE_LIMIT_RPS` | `10` | sustained requests/second per IP |
+| `CID_RATE_LIMIT_BURST` | `20` | burst allowance per IP |
+| `CID_RETENTION_ENABLED` | `true` | prune old `excluded`/`failed` rows |
+| `CID_EXCLUDED_RETENTION_DAYS` | `30` | age at which excluded/failed rows are deleted |
+| `CID_MAINTENANCE_INTERVAL_SECONDS` | `300` | how often the worker reclaims stale claims and prunes |
 | `CID_BATCH_SIZE` | `100` | numbers per scrape call (DIDRepChecker caps at 500) |
 | `CID_IDLE_SECONDS` | `5` | worker sleep when paused or idle |
 | `CID_CPU_HIGH` | `70` | pause checking at/above this CPU % |
 | `CID_CPU_LOW` | `50` | resume checking at/below this CPU % |
 | `CID_CPU_SAMPLE_SECONDS` | `2` | load sampling cadence |
-| `CID_MAX_RETRIES` | `5` | documented ceiling for transient retries |
+| `CID_MAX_RETRIES` | `5` | attempts before a number becomes terminal `failed` |
 | `CID_BACKOFF_BASE_SECONDS` | `30` | first retry delay |
 | `CID_BACKOFF_CAP_SECONDS` | `21600` | retry delay ceiling (6 h) |
 | `CID_MAX_GENERATE_ATTEMPTS` | `50` | resamples before returning 503 |
@@ -173,7 +214,7 @@ happens in `__post_init__`: `cpu_low < cpu_high`, `1 ≤ batch_size ≤ 500`,
 | `CID_RCK_CONCURRENCY` | `30` | forwarded to `concurrent_requests` |
 | `CID_STALE_CLAIM_SECONDS` | `900` | reclaim `checking` rows older than this |
 
-### 5.2 `generator.py` — the generation flow
+### 5.2 `generation/` — the generation flow
 
 A behavior-preserving port of `learning_rsrc/didapi/main.py`.
 
@@ -216,7 +257,7 @@ raise NoUsableNumber(...)                             # mapped to HTTP 503
 (`thousands[0]`), which caps each NPA/NXX at 1000 possible numbers. That is intentional — it is
 what produces today's output distribution — and it is documented so it is a conscious choice.
 
-### 5.3 `storage.py` — the registry
+### 5.3 `db/` — the registry
 
 One table, one row per number. The whitelist and excludelist are views over `status`; that keeps
 "is this number queued *or* already known?" a single primary-key lookup and every transition a
@@ -247,14 +288,24 @@ CREATE INDEX IF NOT EXISTS idx_registry_status ON number_registry(status);
                                  │                           ├─ Positive ─────────► whitelisted
                                  │                           ├─ Negative/Neutral/
                                  │                           │  Not Found/No Data ─► excluded
-                                 └──── defer (backoff) ◄─────┤
-                                                             └─ transient error
+                                 ├──── defer (backoff) ◄─────┤
+                                 │                           └─ transient error
+                                 │
+                                 └── mark_failed ◄── attempts reached CID_MAX_RETRIES
+                                                     (terminal, neither safe nor bad)
+
    stale recovery: checking ──(updated_at older than cutoff)──► pending
+   retention:      excluded/failed ──(older than N days)──► deleted
 ```
 
-`whitelisted` and `excluded` are terminal. `claim_batch` selects only `pending` rows whose
-`next_attempt_at <= now`, so backoff is expressed purely in data — there is no in-memory timer
-to lose on restart.
+`whitelisted`, `excluded` and `failed` are terminal. `claim_batch` selects only `pending` rows
+whose `next_attempt_at <= now`, so backoff is expressed purely in data — there is no in-memory
+timer to lose on restart.
+
+**Why `failed` exists.** A number whose checks only ever timed out is *unknown*, not bad. Bucketing
+it with `excluded` would silently ban a number we never actually evaluated; leaving it `pending`
+forever would make the queue grow without bound. `failed` is the honest third option: terminal,
+never served as whitelisted, and eligible for retention.
 
 **Connection strategy.** One long-lived `aiosqlite` connection with `journal_mode=WAL`,
 `synchronous=NORMAL`, `busy_timeout=5000`. All writes go through a single `asyncio.Lock`, which
@@ -293,7 +344,7 @@ def should_pause(self) -> bool:
 `note_request(±1)` is called in a `try/finally` around the generate handler, and the counter is
 clamped at zero so a stray decrement can never make it go negative.
 
-### 5.5 `checker.py` — the background worker
+### 5.5 `checking/` — the background worker
 
 One loop, started in the app lifespan, guarded so a bad batch can never kill the task.
 
@@ -327,28 +378,44 @@ and concurrency), results indexed by `phone_number`:
 delay = min(base * (2 ** (attempts - 1)), cap)
 ```
 
-A number that keeps failing simply stays `pending` with a distant `next_attempt_at`. It is never
-silently dropped and never wrongly excluded. If the whole `scrape_async` call raises, every row
-in the batch is deferred — no row is left stuck in `checking`.
+A number that keeps failing is retried with backoff until `CID_MAX_RETRIES`, then moved to the
+terminal `failed` status. It is never silently dropped and never wrongly excluded. If the whole
+`scrape_async` call raises, every row in the batch is deferred — no row is left stuck in
+`checking`. Each row's filing is also individually wrapped, so one bad result cannot abandon the
+rest of the batch.
 
-### 5.6 `app.py` — wiring and HTTP
+### 5.6 `app.py` and `http/` — composition and the HTTP surface
 
-**Lifespan** does, in order: `storage.init()` → `recover_stale_claims()` → build the scraper from
-`did_intel` (importing it via `sys.path` from `CID_DIDRC_SRC`) → `scraper.start()` → create the
-`LoadMonitor` and `CheckWorker` as background tasks. Shutdown reverses it: stop both tasks, cancel
-and await them, close the scraper, close storage.
+**Lifespan** does, in order: `registry.open()` → `recover_stale()` → `ScraperAdapter.start()` →
+create the `LoadMonitor` and `CheckWorker` as background tasks. Shutdown reverses it: stop both
+tasks, cancel and await them, close the scraper, close the registry.
 
-| Route | Returns |
-|---|---|
-| `GET /generate?cid=` | plain text 11-digit number; 400 invalid CID; 503 if resampling is exhausted |
-| `GET /health` | `OK` |
-| `GET /stats` | per-status counts + load snapshot (CPU, paused, in_flight, thresholds) |
-| `GET /whitelist?limit=&offset=` | page of whitelisted numbers |
-| `GET /excludelist?limit=&offset=` | page of excluded numbers |
-| `GET /pending?limit=&offset=` | page of queued numbers |
+| Route | Auth | Returns |
+|---|---|---|
+| `GET /generate?cid=` | yes | plain text 11-digit number; 400 invalid CID; 503 if resampling is exhausted |
+| `GET /health` | no | `OK`, or `503 UNHEALTHY` when the database is unreachable |
+| `GET /stats` | yes | per-status counts, total rows, load snapshot (CPU, paused, in_flight, thresholds) |
+| `GET /whitelist?limit=&offset=` | yes | page of whitelisted numbers |
+| `GET /excludelist?limit=&offset=` | yes | page of excluded numbers |
+| `GET /pending?limit=&offset=` | yes | page of queued numbers |
+| `GET /failed?limit=&offset=` | yes | page of numbers that exhausted retries |
+
+Interactive docs (`/docs`, `/redoc`, `/openapi.json`) are disabled — they expose the full schema
+and are not useful in production.
 
 `/generate` increments the in-flight counter before generating and decrements it in a `finally`,
 so the worker is guaranteed to see the request as active for its whole duration.
+
+**Security layers.** `security.py` holds an `X-API-Key` dependency (constant-time comparison, so
+keys cannot be probed by timing) applied to every route except `/health`, and a per-client-IP
+token bucket applied as middleware. The bucket is pruned once it exceeds 1024 entries so it
+cannot grow without bound. `require_api_key` reads settings off `request.app.state`, so keys are
+never baked into module scope.
+
+**Logging** is configured at import time, not inside `main()`. This matters: under systemd the
+unit runs `python -m callerid.app` (which calls `main`), but if anyone instead runs
+`uvicorn callerid.app:app` directly, import-time configuration means application logs still
+appear rather than vanishing.
 
 ---
 
@@ -380,10 +447,13 @@ the other's job.
 3. **A number is in exactly one state** — primary key plus single-`UPDATE` transitions.
 4. **`/generate` never waits on the checker** — it performs only a status read and a `pending`
    insert, both sub-millisecond.
-5. **Crash safety** — `pending` rows persist; `checking` rows are reclaimed after
-   `CID_STALE_CLAIM_SECONDS`.
+5. **Crash safety** — `pending` rows persist; `checking` rows are reclaimed by the periodic
+   maintenance tick (every `CID_MAINTENANCE_INTERVAL_SECONDS`) and again at startup, so a worker
+   that dies mid-batch cannot strand rows while the process lives on.
 6. **Idempotent enqueue** — `INSERT OR IGNORE`; no duplicate queue entries.
 7. **Transient errors never become exclusions** — only a real verdict can exclude.
+8. **Bounded growth** — retries stop at `CID_MAX_RETRIES`; old `excluded`/`failed` rows are pruned.
+9. **Every route that reveals data or costs work is authenticated** — only `/health` is open.
 
 ---
 
@@ -394,29 +464,58 @@ pip install -r requirements.txt
 python -m callerid.app          # or run.bat / run.sh
 ```
 
-Then:
+Then (auth disabled by default for local development):
 
 ```bash
-curl "http://localhost:5002/health"                        # OK
-curl "http://localhost:5002/generate?cid=19138452432"      # 11-digit number
-curl "http://localhost:5002/generate?cid=9138452432"       # 11-digit number
-curl "http://localhost:5002/stats"                         # counts + load
+curl "http://127.0.0.1:5002/health"                        # OK
+curl "http://127.0.0.1:5002/generate?cid=19138452432"      # 11-digit number
+curl "http://127.0.0.1:5002/generate?cid=9138452432"       # 11-digit number
+curl "http://127.0.0.1:5002/stats"                         # counts + load
 ```
+
+With auth enabled, add `-H "X-API-Key: <key>"` to every call except `/health`.
 
 `workers=1` is not optional: the worker task and the in-memory load state are per-process.
 
 ---
 
+## 8b. Production deployment
+
+Everything needed to run this on a VPS lives in `deploy/`:
+
+| File | Purpose |
+|---|---|
+| `deploy/README.md` | Step-by-step provisioning, TLS, verification, operations |
+| `deploy/install.sh` | Creates the service user, venv, env file, systemd unit; starts the service |
+| `deploy/callerid-api.service` | systemd unit with hardening (`ProtectSystem=strict`, `NoNewPrivileges`, dedicated user, `ReadWritePaths` limited to the data dir) |
+| `deploy/callerid-api.env.example` | Fully commented environment template |
+| `deploy/nginx-callerid-api.conf` | TLS reverse proxy, request limits, security headers, `limit_req` |
+| `deploy/backup.sh` | Consistent `sqlite3 .backup` snapshot with rotation and restore instructions |
+
+Posture by default:
+
+- **Bind is `127.0.0.1`.** The app is never exposed directly; nginx terminates TLS on 443.
+- **Auth defaults to off, and says so loudly** — startup logs a warning when
+  `CID_API_KEY_REQUIRED` is false. The env template sets it to `true` with instructions to
+  generate a key.
+- **Dependencies are pinned exactly** (`requirements.txt`), with test deps split into
+  `requirements-dev.txt`.
+- **Backups are consistent under load** — `sqlite3 .backup` rather than copying the file.
+- **Logging works under systemd** — import-time `basicConfig`, output to journald.
+
+---
+
 ## 9. Verification performed
 
-**Unit and integration tests — 47 passing.**
+**Unit and integration tests — 87 passing.**
 
-| File | Cases | Covers |
-|---|---|---|
-| `test_generator.py` | 22 | CID normalization (valid/unusual/invalid), CSV loading, output format, state routing, fallback for unknown area codes, and all four `resolve()` paths (new, whitelisted, skip-excluded, exhaustion) |
-| `test_storage.py` | 8 | enqueue idempotence, claim moves pending→checking, `next_attempt_at` respected, whitelist/exclude filing, defer increments attempts, stale-claim recovery, counts and listing |
-| `test_checker.py` | 12 | classification of every reputation value, Positive→whitelist, Negative→excludelist, Timeout→deferred with backoff, missing result→deferred, scraper exception→whole batch deferred, paused worker performs no work |
-| `test_app.py` | 7 | live ASGI app with a stubbed scraper: health, generate returns an 11-digit number and enqueues, invalid CID → 400, worker promotes pending → whitelisted, DNIS + generated number both enqueued, a known DNIS is not reset to `pending`, and a DNIS with a negative reputation lands in the excludelist |
+| File | Covers |
+|---|---|
+| `test_generator.py` | phone normalization (valid/unusual/invalid, `to_national`), provider table loading and failure, area-code routing, and every `resolve()` path (new, whitelisted, skip-excluded, exhaustion) |
+| `test_storage.py` | enqueue idempotence, status predicates, verdict detail persistence, `mark_failed` terminality, claim→checking, `next_attempt_at` gating, batch limits, stale recovery (both directions), counts/listings, `total_rows`/`ping`, retention pruning and its refusals |
+| `test_checker.py` | classification of every reputation value (including case sensitivity), retry budget and backoff sequence, Positive→whitelist, Negative→exclude, transient→defer, missing result→defer, retries ending in `failed`, per-row error isolation, paused worker, scrape failure, maintenance recovery and interval gating |
+| `test_app.py` | health (including `503` when the DB is closed), generate format, invalid CID → 400, docs disabled, DNIS + generated number both enqueued, known DNIS not requeued, worker promotion, negative DNIS exclusion, stats/listings, pagination validation |
+| `test_security.py` | auth off/on, missing key → 401, wrong key → 403, valid key → 200, multiple keys, every data endpoint gated, `/health` never gated, rate limit → 429 with `Retry-After`, `/health` exempt, rate limiting disableable |
 
 **Live smoke test** (port 5099, stubbed scraper, temp DB, real server + CSV + SQLite + worker):
 
@@ -530,11 +629,52 @@ would return 503 by design, rather than serve a known-bad number.
 
 ## 12. Change log
 
+**Refactor into layered packages.** The four flat modules (`storage.py`, `generator.py`,
+`checker.py`, `security.py`, ~1000 lines total) were split by responsibility:
+
+- `db/` — `Database` (connection + write lock), then `numbers`, `queue`, `reports` repositories
+  behind a `Registry` facade.
+- `generation/` — `ProviderTable` (CSV) separated from `GenerationService` (serving policy).
+- `checking/` — `ScraperAdapter`, `classify` (pure), `RetryPolicy` (pure), `BatchProcessor`
+  (decisions), `CheckWorker` (loop), `Maintenance` (housekeeping).
+- `http/` — `auth`, `ratelimit`, `middleware`, typed `deps`, and two routers.
+- Shared: `phone.py`, `statuses.py`, `models.py`, `logging_config.py`.
+
+Behaviour is unchanged; `app.py` is now purely a composition root. Two structural improvements
+came out of it: results are converted to a typed `ScrapeResult` at the scraper boundary (no string
+key digging further in), and retry arithmetic became a testable `RetryPolicy`. `test_maintenance`
+was folded into `test_checker`, whose coverage grew. Tests went from 64 to 87.
+
+**Production hardening.** Closed the gaps found in the pre-deploy audit:
+
+- **Authentication** (`http/auth.py`): `X-API-Key` dependency with constant-time comparison on
+  every route except `/health`.
+- **Rate limiting** (`http/ratelimit.py`, `http/middleware.py`): per-client-IP token bucket,
+  pruned when large; `/health` exempt.
+- **Retention** (`db/reports.py:purge_old`): old `excluded`/`failed` rows are deleted after
+  `CID_EXCLUDED_RETENTION_DAYS`; whitelisted rows are never pruned.
+- **Retry ceiling** (`checking/retry.py`, `checking/worker.py`): after `CID_MAX_RETRIES` a number
+  becomes terminal `failed` instead of retrying forever. `failed` is neither whitelisted nor
+  excluded.
+- **Periodic maintenance** (`checking/maintenance.py`): stale `checking` rows are reclaimed every
+  `CID_MAINTENANCE_INTERVAL_SECONDS`, not only at startup.
+- **Row-level error isolation** (`checking/worker.py:BatchProcessor`): one failing result can no
+  longer strand the rest of a batch in `checking`.
+- **Health probe** (`http/routes_generate.py`): `/health` touches the database and returns
+  `503 UNHEALTHY` when broken.
+- **Logging** (`logging_config.py`) configured at import time so it survives being launched via
+  `uvicorn callerid.app:app`.
+- **Bind default** changed to `127.0.0.1`; `/docs`, `/redoc`, `/openapi.json` disabled.
+- **Pinned dependencies** (`requirements.txt`, new `requirements-dev.txt`).
+- **Deployment artifacts** (`deploy/`): hardened systemd unit, nginx TLS config, provisioning
+  script, env template, consistent backup script, and a VPS runbook.
+
+Tests grew from 47 to 64 in this pass, then to 87 after the package refactor.
+
 **DNIS is now checked too.** `/generate` enqueues the inbound DNIS alongside the generated
 number. Both go through the same checker and the same whitelist/excludelist rules. The DNIS is
 added only if it has never been seen (`enqueue_if_new`), so an existing verdict is never reset.
-Implemented in `callerid/app.py` with three new integration tests in `tests/test_app.py`
-(47 tests total).
+Implemented in `callerid/app.py` with three new integration tests in `tests/test_app.py`.
 
 ---
 

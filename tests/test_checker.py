@@ -1,4 +1,4 @@
-"""Tests for the background checker's classification and routing."""
+"""Tests for result classification, retry policy, and the batch processor."""
 
 from __future__ import annotations
 
@@ -6,39 +6,23 @@ import time
 
 import pytest
 
-from callerid.checker import CheckWorker, classify
-from callerid.storage import (
-    STATUS_EXCLUDED,
-    STATUS_PENDING,
-    STATUS_WHITELISTED,
-    Storage,
-)
+from callerid.checking.classification import classify
+from callerid.checking.maintenance import Maintenance
+from callerid.checking.retry import RetryPolicy
+from callerid.checking.worker import BatchProcessor, CheckWorker
+from callerid.db.registry import Registry
+from callerid.models import PendingNumber, ScrapeResult
+from callerid.statuses import CHECKING, EXCLUDED, FAILED, PENDING, WHITELISTED
 
 
-class FakeLoad:
-    def __init__(self, paused: bool = False) -> None:
-        self.paused = paused
-
-    def should_pause(self) -> bool:
-        return self.paused
-
-
-class FakeScraper:
-    def __init__(self, results: dict[str, dict] | Exception) -> None:
-        self.results = results
-        self.calls: list[list[str]] = []
-
-    async def scrape_async(self, numbers):
-        self.calls.append(list(numbers))
-        if isinstance(self.results, Exception):
-            raise self.results
-        return [self.results[n] for n in numbers if n in self.results]
+# -- classification ----------------------------------------------------------
 
 
 @pytest.mark.parametrize(
     "reputation,expected",
     [
         ("Positive", "whitelist"),
+        ("positive", "retry"),
         ("Negative", "exclude"),
         ("Neutral", "exclude"),
         ("Not Found", "exclude"),
@@ -56,88 +40,217 @@ def test_classify(reputation, expected):
     assert classify(reputation) == expected
 
 
+# -- retry policy ------------------------------------------------------------
+
+
+def test_retry_policy_exhaustion():
+    policy = RetryPolicy(max_attempts=3, base_seconds=10, cap_seconds=100)
+    assert not policy.exhausted(1)
+    assert not policy.exhausted(2)
+    assert policy.exhausted(3)
+
+
+def test_retry_policy_backoff_sequence():
+    policy = RetryPolicy(max_attempts=10, base_seconds=10, cap_seconds=35)
+    assert [policy.delay_seconds(n) for n in range(1, 6)] == [10, 20, 35, 35, 35]
+
+
+# -- fixtures ----------------------------------------------------------------
+
+
 @pytest.fixture
-async def storage(tmp_path):
-    instance = Storage(tmp_path / "checker.db")
-    await instance.init()
+async def registry(tmp_path):
+    instance = Registry(tmp_path / "checker.db")
+    await instance.open()
     try:
         yield instance
     finally:
         await instance.close()
 
 
-def make_worker(storage, settings, scraper, paused=False):
-    return CheckWorker(storage, scraper, FakeLoad(paused), settings)
+def make_processor(registry, settings):
+    return BatchProcessor(
+        registry,
+        RetryPolicy(
+            max_attempts=settings.max_retries,
+            base_seconds=settings.backoff_base_seconds,
+            cap_seconds=settings.backoff_cap_seconds,
+        ),
+    )
 
 
-async def test_positive_goes_to_whitelist(storage, settings):
-    await storage.enqueue_if_new("9138452432")
-    scraper = FakeScraper({"9138452432": {"phone_number": "9138452432", "reputation": "Positive"}})
-    worker = make_worker(storage, settings, scraper)
-
-    rows = await storage.claim_batch(10)
-    await worker._process(rows)
-
-    assert await storage.is_whitelisted("9138452432")
+def result(number: str, reputation: str) -> ScrapeResult:
+    return ScrapeResult(phone_number=number, reputation=reputation)
 
 
-async def test_negative_goes_to_excludelist(storage, settings):
-    await storage.enqueue_if_new("9138452432")
-    scraper = FakeScraper({"9138452432": {"phone_number": "9138452432", "reputation": "Negative"}})
-    worker = make_worker(storage, settings, scraper)
-
-    rows = await storage.claim_batch(10)
-    await worker._process(rows)
-
-    assert await storage.is_excluded("9138452432")
+async def claim(registry, now=0):
+    return await registry.queue.claim_batch(10, now=now)
 
 
-async def test_transient_error_defers_with_backoff(storage, settings):
-    await storage.enqueue_if_new("9138452432", now=0)
-    scraper = FakeScraper({"9138452432": {"phone_number": "9138452432", "reputation": "Timeout"}})
-    worker = make_worker(storage, settings, scraper)
-
-    rows = await storage.claim_batch(10, now=0)
-    await worker._process(rows)
-
-    assert await storage.get_status("9138452432") == STATUS_PENDING
-    # Deferred into the future: not claimable now, claimable well after the backoff.
-    assert await storage.claim_batch(10, now=0) == []
-    rows = await storage.claim_batch(10, now=time.time() + 10_000)
-    assert rows[0]["attempts"] == 1
+# -- batch processor ---------------------------------------------------------
 
 
-async def test_missing_result_defers(storage, settings):
-    await storage.enqueue_if_new("9138452432", now=0)
-    scraper = FakeScraper({})
-    worker = make_worker(storage, settings, scraper)
+async def test_positive_is_whitelisted(registry, settings):
+    await registry.numbers.enqueue_if_new("9138452432", now=0)
+    rows = await claim(registry)
+    processor = make_processor(registry, settings)
 
-    rows = await storage.claim_batch(10, now=0)
-    await worker._process(rows)
+    await processor.process(rows, {"9138452432": result("9138452432", "Positive")})
 
-    assert await storage.get_status("9138452432") == STATUS_PENDING
-
-
-async def test_scrape_exception_defers_whole_batch(storage, settings):
-    await storage.enqueue_if_new("9138452432", now=0)
-    await storage.enqueue_if_new("9138452433", now=0)
-    scraper = FakeScraper(RuntimeError("boom"))
-    worker = make_worker(storage, settings, scraper)
-
-    rows = await storage.claim_batch(10, now=0)
-    await worker._process(rows)
-
-    assert await storage.get_status("9138452432") == STATUS_PENDING
-    assert await storage.get_status("9138452433") == STATUS_PENDING
+    assert await registry.numbers.is_whitelisted("9138452432")
 
 
-async def test_worker_skips_when_paused(storage, settings):
-    await storage.enqueue_if_new("9138452432", now=0)
-    scraper = FakeScraper({})
-    worker = make_worker(storage, settings, scraper, paused=True)
+async def test_negative_is_excluded(registry, settings):
+    await registry.numbers.enqueue_if_new("9138452432", now=0)
+    rows = await claim(registry)
+    processor = make_processor(registry, settings)
 
-    worker._stop.set()  # exit after one pass
+    await processor.process(rows, {"9138452432": result("9138452432", "Negative")})
+
+    assert await registry.numbers.is_excluded("9138452432")
+
+
+async def test_transient_is_deferred_not_excluded(registry, settings):
+    await registry.numbers.enqueue_if_new("9138452432", now=0)
+    rows = await claim(registry)
+    processor = make_processor(registry, settings)
+
+    await processor.process(rows, {"9138452432": result("9138452432", "Timeout")})
+
+    assert await registry.numbers.get_status("9138452432") == PENDING
+    assert not await registry.numbers.is_excluded("9138452432")
+    # Push past the backoff window to confirm the attempt was recorded.
+    later = await registry.queue.claim_batch(10, now=time.time() + 100_000)
+    assert later[0].attempts == 1
+
+
+async def test_missing_result_is_deferred(registry, settings):
+    await registry.numbers.enqueue_if_new("9138452432", now=0)
+    rows = await claim(registry)
+    processor = make_processor(registry, settings)
+
+    await processor.process(rows, {})
+
+    assert await registry.numbers.get_status("9138452432") == PENDING
+
+
+async def test_retries_end_in_failed(registry, settings):
+    processor = make_processor(registry, settings)
+    await registry.numbers.enqueue_if_new("9138452432", now=0)
+
+    for attempt in range(settings.max_retries):
+        rows = await claim(registry, now=time.time() + attempt * 1_000_000)
+        assert rows, f"expected a claimable row on attempt {attempt}"
+        await processor.process(rows, {"9138452432": result("9138452432", "Timeout")})
+
+    assert await registry.numbers.get_status("9138452432") == FAILED
+    assert await registry.queue.claim_batch(10, now=time.time() + 10**9) == []
+
+
+async def test_one_bad_row_does_not_abandon_the_batch(registry, settings, monkeypatch):
+    await registry.numbers.enqueue_if_new("9138452432", now=0)
+    await registry.numbers.enqueue_if_new("9138452433", now=0)
+    rows = await claim(registry)
+    processor = make_processor(registry, settings)
+
+    original = registry.numbers.save_verdict
+
+    async def boom(number, status, result):
+        if number == "9138452432":
+            raise RuntimeError("simulated filing failure")
+        await original(number, status, result)
+
+    monkeypatch.setattr(registry.numbers, "save_verdict", boom)
+
+    await processor.process(
+        rows,
+        {
+            "9138452432": result("9138452432", "Positive"),
+            "9138452433": result("9138452433", "Negative"),
+        },
+    )
+
+    # The failing row is requeued rather than stranded; the other is filed normally.
+    assert await registry.numbers.get_status("9138452432") == PENDING
+    assert await registry.numbers.get_status("9138452433") == EXCLUDED
+
+
+# -- worker loop -------------------------------------------------------------
+
+
+class FakeLoad:
+    def __init__(self, paused: bool = False) -> None:
+        self.paused = paused
+
+    def should_pause(self) -> bool:
+        return self.paused
+
+
+class StubChecker:
+    def __init__(self, raiser: Exception | None = None) -> None:
+        self.calls: list[list[str]] = []
+        self.raiser = raiser
+
+    async def check(self, numbers):
+        self.calls.append(list(numbers))
+        if self.raiser:
+            raise self.raiser
+        return {n: ScrapeResult(phone_number=n, reputation="Positive") for n in numbers}
+
+
+async def test_worker_does_nothing_when_paused(registry, settings):
+    await registry.numbers.enqueue_if_new("9138452432", now=0)
+    checker = StubChecker()
+    worker = CheckWorker(registry, checker, FakeLoad(paused=True), settings)
+
+    worker.stop()
     await worker.run()
 
-    assert scraper.calls == []
-    assert await storage.get_status("9138452432") == STATUS_PENDING
+    assert checker.calls == []
+    assert await registry.numbers.get_status("9138452432") == PENDING
+
+
+async def test_worker_scrape_failure_defers_batch(registry, settings):
+    await registry.numbers.enqueue_if_new("9138452432", now=0)
+    worker = CheckWorker(registry, StubChecker(raiser=RuntimeError("boom")), FakeLoad(), settings)
+
+    rows = await claim(registry)
+    await worker._check_and_file(rows)
+
+    assert await registry.numbers.get_status("9138452432") == PENDING
+
+
+async def test_worker_files_successful_batch(registry, settings):
+    await registry.numbers.enqueue_if_new("9138452432", now=0)
+    worker = CheckWorker(registry, StubChecker(), FakeLoad(), settings)
+
+    rows = await claim(registry)
+    await worker._check_and_file(rows)
+
+    assert await registry.numbers.get_status("9138452432") == WHITELISTED
+
+
+# -- maintenance -------------------------------------------------------------
+
+
+async def test_maintenance_recovers_stale_claims(registry, settings):
+    await registry.numbers.enqueue_if_new("9138452432", now=0)
+    await claim(registry, now=0)
+    assert await registry.numbers.get_status("9138452432") == CHECKING
+
+    maintenance = Maintenance(registry, settings)
+    await maintenance.run_if_due()
+
+    assert await registry.numbers.get_status("9138452432") == PENDING
+
+
+async def test_maintenance_respects_interval(registry, settings):
+    maintenance = Maintenance(registry, settings)
+    await maintenance.run_if_due()  # first call arms the interval timer
+
+    await registry.numbers.enqueue_if_new("9138452433", now=0)
+    await claim(registry, now=0)
+    assert await registry.numbers.get_status("9138452433") == CHECKING
+
+    await maintenance.run_if_due()  # too soon: must be a no-op
+    assert await registry.numbers.get_status("9138452433") == CHECKING
