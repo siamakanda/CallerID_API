@@ -51,3 +51,9 @@ async def health(registry: RegistryDep) -> PlainTextResponse:
     if not await registry.reports.ping():
         return PlainTextResponse("UNHEALTHY", status_code=503)
     return PlainTextResponse("OK")
+
+
+@router.get("/", response_class=PlainTextResponse)
+async def root(registry: RegistryDep) -> PlainTextResponse:
+    """Home page: same health check as /health."""
+    return await health(registry)

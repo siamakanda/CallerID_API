@@ -1,0 +1,237 @@
+#!/usr/bin/env bash
+# One-shot Linux deployment for CallerID_API (Debian/Ubuntu).
+#
+#   sudo bash linux_deploy.sh
+#   sudo DOMAIN=api.example.com bash linux_deploy.sh
+#   sudo AUTH_REQUIRED=true bash linux_deploy.sh
+#   sudo SKIP_TLS=1 bash linux_deploy.sh        # HTTP only, no certbot
+#
+# Run from the repository root. The script is idempotent: re-running updates the
+# code, restarts the service and re-applies nginx/TLS. An existing
+# /etc/callerid-api.env is preserved.
+set -euo pipefail
+
+# --- configuration (override with environment variables) ---------------------
+SRC_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+APP_DIR="${APP_DIR:-/opt/callerid-api}"
+DATA_DIR="${DATA_DIR:-/var/lib/callerid-api}"
+SERVICE_NAME="${SERVICE_NAME:-callerid-api}"
+SERVICE_USER="${SERVICE_USER:-callerid}"
+ENV_FILE="${ENV_FILE:-/etc/callerid-api.env}"
+DOMAIN="${DOMAIN:-cidapi.autovoiceintegration.com}"
+APP_PORT="${APP_PORT:-5002}"
+AUTH_REQUIRED="${AUTH_REQUIRED:-false}"
+SKIP_TLS="${SKIP_TLS:-0}"
+
+log() { printf '\n==> %s\n' "$*"; }
+warn() { printf 'WARNING: %s\n' "$*" >&2; }
+die() { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
+
+# --- preconditions -----------------------------------------------------------
+[[ ${EUID:-1} -eq 0 ]] || die "run as root: sudo bash linux_deploy.sh"
+[[ -f "$SRC_DIR/callerid/app.py" ]] || die "run from the repo root (callerid/app.py not found)"
+
+# --- 1. system packages ------------------------------------------------------
+log "Installing system packages"
+export DEBIAN_FRONTEND=noninteractive
+apt-get update -qq
+apt-get install -y -qq python3-venv sqlite3 nginx certbot python3-certbot-nginx rsync >/dev/null
+
+# --- 2. service user and directories ----------------------------------------
+log "Creating service user and directories"
+id -u "$SERVICE_USER" >/dev/null 2>&1 || \
+    useradd --system --no-create-home --shell /usr/sbin/nologin "$SERVICE_USER"
+install -d -o "$SERVICE_USER" -g "$SERVICE_USER" -m 750 "$DATA_DIR"
+
+# --- 3. deploy the code ------------------------------------------------------
+log "Syncing code to $APP_DIR"
+install -d "$APP_DIR"
+rsync -a --delete \
+    --exclude 'venv' --exclude '__pycache__' --exclude '*.pyc' \
+    "$SRC_DIR/" "$APP_DIR/"
+chown -R "$SERVICE_USER:$SERVICE_USER" "$APP_DIR"
+
+# --- 4. virtualenv and dependencies -----------------------------------------
+log "Creating virtualenv and installing dependencies"
+python3 -m venv "$APP_DIR/venv"
+"$APP_DIR/venv/bin/pip" install --upgrade pip >/dev/null
+"$APP_DIR/venv/bin/pip" install -r "$APP_DIR/requirements.txt"
+
+"$APP_DIR/venv/bin/python" - <<'PY'
+import sys
+sys.path.insert(0, "/opt/callerid-api/vendor")
+from did_intel.scraper import RoboKillerScraper  # noqa: F401
+print("did_intel import OK")
+PY
+
+# --- 5. environment file -----------------------------------------------------
+log "Configuring $ENV_FILE"
+if [[ -f "$ENV_FILE" ]]; then
+    echo "    $ENV_FILE already exists; leaving it untouched."
+    echo "    (auth setting in the file: $(grep -E '^CID_API_KEY_REQUIRED=' "$ENV_FILE" || echo unset))"
+else
+    API_KEY="$(python3 -c 'import secrets; print(secrets.token_urlsafe(32))')"
+    umask 077
+    cat > "$ENV_FILE" <<EOF
+# CallerID_API environment configuration (generated $(date -u +%FT%TZ))
+CID_HOST=127.0.0.1
+CID_PORT=${APP_PORT}
+
+# Authentication
+CID_API_KEY_REQUIRED=${AUTH_REQUIRED}
+CID_API_KEYS=${API_KEY}
+
+# Rate limiting
+CID_RATE_LIMIT_ENABLED=true
+CID_RATE_LIMIT_RPS=10
+CID_RATE_LIMIT_BURST=20
+
+# Storage
+CID_DB_PATH=${DATA_DIR}/callerid.db
+CID_CSV_PATH=${APP_DIR}/callerid/data/filtered_providers.csv
+
+# Retention
+CID_RETENTION_ENABLED=true
+CID_EXCLUDED_RETENTION_DAYS=30
+CID_MAINTENANCE_INTERVAL_SECONDS=300
+
+# Background checker
+CID_BATCH_SIZE=100
+CID_IDLE_SECONDS=5
+CID_CPU_HIGH=70
+CID_CPU_LOW=50
+CID_CPU_SAMPLE_SECONDS=2
+CID_STALE_CLAIM_SECONDS=900
+
+# Upstream scraping
+CID_RCK_RPS=5
+CID_RCK_CONCURRENCY=30
+CID_MAX_RETRIES=5
+CID_BACKOFF_BASE_SECONDS=30
+CID_BACKOFF_CAP_SECONDS=21600
+EOF
+    chmod 600 "$ENV_FILE"
+    echo "    Generated $ENV_FILE (API key written to CID_API_KEYS)."
+fi
+
+# --- 6. systemd unit ---------------------------------------------------------
+log "Installing systemd unit"
+sed "s#/opt/callerid-api#${APP_DIR}#g; s#/var/lib/callerid-api#${DATA_DIR}#g" \
+    "$APP_DIR/deploy/callerid-api.service" > "/etc/systemd/system/${SERVICE_NAME}.service"
+install -d "/etc/systemd/system/${SERVICE_NAME}.service.d"
+cat > "/etc/systemd/system/${SERVICE_NAME}.service.d/home.conf" <<EOF
+[Service]
+Environment=HOME=${DATA_DIR}
+EOF
+systemctl daemon-reload
+systemctl enable "${SERVICE_NAME}.service"
+systemctl restart "${SERVICE_NAME}.service"
+
+log "Waiting for the service to become healthy"
+for _ in $(seq 1 30); do
+    if curl -fsS "http://127.0.0.1:${APP_PORT}/health" >/dev/null 2>&1; then
+        echo "    health OK"
+        break
+    fi
+    sleep 1
+done
+
+# --- 7. nginx reverse proxy --------------------------------------------------
+log "Configuring nginx for $DOMAIN"
+mkdir -p /etc/nginx/snippets
+{
+    echo "# Cloudflare edge ranges (https://www.cloudflare.com/ips/)"
+    for ip in $(curl -s --max-time 10 https://www.cloudflare.com/ips-v4 || true); do
+        echo "set_real_ip_from $ip;"
+    done
+    for ip in $(curl -s --max-time 10 https://www.cloudflare.com/ips-v6 || true); do
+        echo "set_real_ip_from $ip;"
+    done
+    echo "real_ip_header CF-Connecting-IP;"
+} > /etc/nginx/snippets/cloudflare-realip.conf
+
+cat > "/etc/nginx/sites-available/${SERVICE_NAME}" <<EOF
+# CallerID_API reverse proxy for ${DOMAIN}
+limit_req_zone \$binary_remote_addr zone=${SERVICE_NAME}:10m rate=20r/s;
+
+server {
+    listen 80;
+    listen [::]:80;
+    server_name ${DOMAIN};
+
+    include /etc/nginx/snippets/cloudflare-realip.conf;
+
+    client_max_body_size 8k;
+    client_body_timeout 10s;
+    client_header_timeout 10s;
+
+    add_header X-Content-Type-Options "nosniff" always;
+    add_header X-Frame-Options "DENY" always;
+    add_header Referrer-Policy "no-referrer" always;
+
+    location = /health {
+        access_log off;
+        proxy_pass http://127.0.0.1:${APP_PORT};
+        proxy_set_header Host \$host;
+        proxy_set_header X-Forwarded-For \$remote_addr;
+        proxy_connect_timeout 2s;
+        proxy_read_timeout 5s;
+    }
+
+    location / {
+        limit_req zone=${SERVICE_NAME} burst=40 nodelay;
+        limit_req_status 429;
+
+        proxy_pass http://127.0.0.1:${APP_PORT};
+        proxy_http_version 1.1;
+        proxy_set_header Host \$host;
+        proxy_set_header X-Forwarded-For \$remote_addr;
+        proxy_set_header X-Forwarded-Proto \$scheme;
+        proxy_connect_timeout 5s;
+        proxy_read_timeout 30s;
+    }
+}
+EOF
+ln -sf "/etc/nginx/sites-available/${SERVICE_NAME}" "/etc/nginx/sites-enabled/${SERVICE_NAME}"
+nginx -t
+systemctl enable --now nginx >/dev/null
+systemctl reload nginx
+
+# --- 8. TLS ------------------------------------------------------------------
+if [[ "$SKIP_TLS" == "1" ]]; then
+    log "Skipping TLS (SKIP_TLS=1); serving HTTP only"
+else
+    log "Requesting/renewing Let's Encrypt certificate for $DOMAIN"
+    if certbot --nginx -d "$DOMAIN" --non-interactive --agree-tos \
+            --register-unsafely-without-email --redirect; then
+        echo "    HTTPS enabled"
+    else
+        warn "certbot failed. $DOMAIN must resolve to this server for HTTP-01."
+        warn "HTTP is already serving; re-run once DNS is correct."
+    fi
+fi
+
+# --- 9. daily backups --------------------------------------------------------
+log "Installing daily backup cron"
+chmod +x "$APP_DIR/deploy/backup.sh"
+cat > "/etc/cron.d/${SERVICE_NAME}-backup" <<EOF
+SHELL=/bin/bash
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+15 3 * * * root ${APP_DIR}/deploy/backup.sh >> /var/log/${SERVICE_NAME}-backup.log 2>&1
+EOF
+chmod 644 "/etc/cron.d/${SERVICE_NAME}-backup"
+
+# --- 10. summary -------------------------------------------------------------
+log "Deployment complete"
+echo "    Service : ${SERVICE_NAME} ($(systemctl is-active "$SERVICE_NAME"))"
+echo "    App bind: 127.0.0.1:${APP_PORT}"
+echo "    Env file: ${ENV_FILE}"
+if [[ "$SKIP_TLS" == "1" ]]; then
+    echo "    URL     : http://${DOMAIN}"
+else
+    echo "    URL     : https://${DOMAIN}"
+fi
+echo
+echo "    Health : curl https://${DOMAIN}/health"
+echo "    Generate: curl \"https://${DOMAIN}/generate?cid=19138452432\""
+echo "    Logs   : journalctl -u ${SERVICE_NAME} -f"
