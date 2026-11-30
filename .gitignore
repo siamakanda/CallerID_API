@@ -1,0 +1,37 @@
+# Byte-compiled / cache
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Virtual environments
+env/
+venv/
+.venv/
+ENV/
+
+# Runtime data (generated on first run)
+callerid/data/*.db
+callerid/data/*.db-wal
+callerid/data/*.db-shm
+
+# Test / tooling caches
+.pytest_cache/
+.coverage
+coverage.xml
+htmlcov/
+.mypy_cache/
+.ruff_cache/
+
+# Editor / OS
+.vscode/
+.idea/
+*.swp
+.DS_Store
+Thumbs.db
+
+# Local config
+.env
+.env.*
+
+# Tooling metadata (agent/taste state, not part of the project)
+.commandcode/
