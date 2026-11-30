@@ -65,6 +65,10 @@ from did_intel.scraper import RoboKillerScraper  # noqa: F401
 print("did_intel import OK")
 PY
 
+log "Installing list inspection CLI"
+chmod +x "$APP_DIR/callerid-lists"
+install -m 755 "$APP_DIR/callerid-lists" /usr/local/bin/callerid-lists
+
 # --- 5. environment file -----------------------------------------------------
 log "Configuring $ENV_FILE"
 if [[ -f "$ENV_FILE" ]]; then
@@ -162,12 +166,16 @@ fi
 
 cat > "/etc/nginx/sites-available/${SERVICE_NAME}" <<EOF
 # CallerID_API reverse proxy for ${DOMAIN}
+# Redacted access log: path/status only, never the query string (which carries the caller's cid).
+log_format cid_redacted '\$remote_addr - \$remote_user [\$time_local] "\$request_method \$uri \$server_protocol" \$status \$body_bytes_sent "\$http_referer" "\$http_user_agent"';
 ${LIMIT_ZONE}
 
 server {
     listen 80;
     listen [::]:80;
     server_name ${DOMAIN};
+
+    access_log /var/log/nginx/${SERVICE_NAME}.access.log cid_redacted;
 
     include /etc/nginx/snippets/cloudflare-realip.conf;
 
@@ -213,6 +221,9 @@ else
     log "Requesting/renewing Let's Encrypt certificate for $DOMAIN"
     if certbot --nginx -d "$DOMAIN" --non-interactive --agree-tos \
             --register-unsafely-without-email --redirect; then
+        # certbot creates a separate plain-HTTP redirect block; don't log its query strings.
+        sed -i '/^    listen 80;/a\    access_log off;' "/etc/nginx/sites-available/${SERVICE_NAME}"
+        nginx -t && systemctl reload nginx
         echo "    HTTPS enabled"
     else
         warn "certbot failed. $DOMAIN must resolve to this server for HTTP-01."

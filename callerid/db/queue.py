@@ -16,33 +16,27 @@ class QueueRepository:
     async def claim_batch(self, limit: int, now: float | None = None) -> list[PendingNumber]:
         """Atomically move up to ``limit`` due pending rows into ``checking``.
 
-        Select and update happen under one write lock, so two callers cannot claim the same row.
+        A single ``UPDATE ... RETURNING`` under the write lock selects and transitions the rows
+        in one statement, so two callers cannot claim the same row.
         """
         timestamp = time.time() if now is None else now
         async with self.db.write_lock:
-            rows = await self.db.fetch_all(
+            async with self.db.conn.execute(
                 """
-                SELECT phone_number, attempts
-                FROM number_registry
-                WHERE status = ? AND next_attempt_at <= ?
-                ORDER BY next_attempt_at
-                LIMIT ?
-                """,
-                (PENDING, timestamp, limit),
-            )
-            if not rows:
-                return []
-
-            numbers = [row["phone_number"] for row in rows]
-            placeholders = ",".join("?" * len(numbers))
-            await self.db.conn.execute(
-                f"""
                 UPDATE number_registry
                 SET status = ?, updated_at = ?
-                WHERE phone_number IN ({placeholders}) AND status = ?
+                WHERE phone_number IN (
+                    SELECT phone_number
+                    FROM number_registry
+                    WHERE status = ? AND next_attempt_at <= ?
+                    ORDER BY next_attempt_at
+                    LIMIT ?
+                )
+                RETURNING phone_number, attempts
                 """,
-                (CHECKING, timestamp, *numbers, PENDING),
-            )
+                (CHECKING, timestamp, PENDING, timestamp, limit),
+            ) as cursor:
+                rows = await cursor.fetchall()
             await self.db.conn.commit()
 
         return [

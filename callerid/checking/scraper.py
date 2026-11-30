@@ -17,6 +17,26 @@ from callerid.models import ScrapeResult
 from callerid.settings import Settings
 
 
+class _NoCache:
+    """No-op stand-in for DIDRepChecker's raw-result cache.
+
+    The registry is the permanent source of truth and a number is scraped at most once
+    (terminal verdicts never return to the queue), so the cache offers no dedup value. Worse,
+    it would retain transient failures for its 24h TTL and delay legitimate retries.
+    """
+
+    async def get_uncached(
+        self, numbers: list[str]
+    ) -> tuple[dict[str, dict[str, str]], list[str]]:
+        return {}, list(numbers)
+
+    async def save(self, results) -> None:
+        return None
+
+    async def cleanup_expired(self) -> None:
+        return None
+
+
 class ScraperAdapter:
     def __init__(self, settings: Settings) -> None:
         self._settings = settings
@@ -38,6 +58,8 @@ class ScraperAdapter:
                 "concurrent_requests": self._settings.rck_concurrency,
             }
         )
+        # Bypass the vendored raw-result cache; see _NoCache.
+        self._scraper.cache = _NoCache()
         await self._scraper.start()
 
     async def close(self) -> None:

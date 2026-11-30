@@ -26,6 +26,8 @@ class Maintenance:
             return
         self._next_due = timestamp + self.settings.maintenance_interval_seconds
 
+        await self._maintain_database()
+
         recovered = await self.registry.queue.recover_stale(
             cutoff=timestamp - self.settings.stale_claim_seconds
         )
@@ -40,3 +42,9 @@ class Maintenance:
         purged += await self.registry.reports.purge_old(FAILED, cutoff)
         if purged:
             logger.info("Retention purged %d old rows", purged)
+
+    async def _maintain_database(self) -> None:
+        try:
+            await self.registry.db.maintain()
+        except Exception:
+            logger.exception("Database maintenance failed")

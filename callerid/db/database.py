@@ -83,9 +83,19 @@ class Database:
     async def execute(self, sql: str, params: tuple = ()) -> int:
         """Run a write inside the lock. Returns ``rowcount``."""
         async with self.write_lock:
-            cursor = await self.conn.execute(sql, params)
+            async with self.conn.execute(sql, params) as cursor:
+                rowcount = cursor.rowcount
             await self.conn.commit()
-            return cursor.rowcount
+            return rowcount
+
+    async def maintain(self) -> None:
+        """Run cheap periodic SQLite maintenance (planner stats + passive WAL checkpoint)."""
+        async with self.write_lock:
+            async with self.conn.execute("PRAGMA optimize") as cursor:
+                await cursor.fetchall()
+            async with self.conn.execute("PRAGMA wal_checkpoint(PASSIVE)") as cursor:
+                await cursor.fetchall()
+            await self.conn.commit()
 
     async def fetch_one(self, sql: str, params: tuple = ()) -> aiosqlite.Row | None:
         async with self.conn.execute(sql, params) as cursor:

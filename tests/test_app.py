@@ -2,6 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
+import sqlite3
+
 import pytest
 from httpx import ASGITransport, AsyncClient
 
@@ -33,10 +37,19 @@ async def app(settings):
     instance = create_app(settings)
     # ASGITransport does not run lifespan events, so drive them directly.
     await instance.state.callerid.startup()
+    state: AppState = instance.state.callerid
+    # These tests drive processing explicitly via drain(); cancel the live background tasks
+    # so the worker cannot claim rows mid-assertion.
+    for task in state._tasks:
+        task.cancel()
+    for task in state._tasks:
+        with contextlib.suppress(asyncio.CancelledError, Exception):
+            await task
+    state._tasks = []
     try:
         yield instance
     finally:
-        await instance.state.callerid.shutdown()
+        await state.shutdown()
 
 
 @pytest.fixture
@@ -85,6 +98,15 @@ async def test_generate_rejects_invalid_cid(client):
 async def test_docs_are_disabled(client):
     for path in ("/docs", "/redoc", "/openapi.json"):
         assert (await client.get(path)).status_code == 404, path
+
+
+async def test_database_error_returns_503(app, client, monkeypatch):
+    async def boom(_number):
+        raise sqlite3.OperationalError("disk I/O error")
+
+    monkeypatch.setattr(app.state.callerid.registry.numbers, "get_status", boom)
+    response = await client.get("/generate", params={"cid": "9138452432"})
+    assert response.status_code == 503
 
 
 # -- ANI (generated caller ID) is checked; DNIS is never queued ---------------

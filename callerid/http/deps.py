@@ -35,7 +35,7 @@ def get_load_monitor(request: Request) -> LoadMonitor:
     return request.app.state.callerid.load
 
 
-def get_max_generate_attempts(settings: "SettingsDep") -> int:
+def get_max_generate_attempts(settings: SettingsDep) -> int:
     return settings.max_generate_attempts
 
 

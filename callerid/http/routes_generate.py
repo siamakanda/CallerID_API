@@ -5,6 +5,7 @@ from __future__ import annotations
 from fastapi import APIRouter, HTTPException
 from fastapi.responses import PlainTextResponse
 
+from callerid.db.registry import Registry
 from callerid.generation.service import NoUsableNumber
 from callerid.http.deps import (
     AuthRequired,
@@ -30,7 +31,7 @@ async def generate(
     try:
         national = normalize_cid(cid)
     except InvalidCid:
-        raise HTTPException(status_code=400, detail="Invalid CID")
+        raise HTTPException(status_code=400, detail="Invalid CID") from None
 
     load.note_request(1)
     try:
@@ -39,20 +40,24 @@ async def generate(
         number, _outcome = await generator.resolve(national, registry.numbers, max_attempts)
         return number
     except NoUsableNumber:
-        raise HTTPException(status_code=503, detail="No usable number available")
+        raise HTTPException(status_code=503, detail="No usable number available") from None
     finally:
         load.note_request(-1)
 
 
-@router.get("/health", response_class=PlainTextResponse)
-async def health(registry: RegistryDep) -> PlainTextResponse:
-    """Liveness plus readiness: fails when the database is unreachable."""
+async def _health(registry: Registry) -> PlainTextResponse:
     if not await registry.reports.ping():
         return PlainTextResponse("UNHEALTHY", status_code=503)
     return PlainTextResponse("OK")
 
 
+@router.get("/health", response_class=PlainTextResponse)
+async def health(registry: RegistryDep) -> PlainTextResponse:
+    """Liveness plus readiness: fails when the database is unreachable."""
+    return await _health(registry)
+
+
 @router.get("/", response_class=PlainTextResponse)
 async def root(registry: RegistryDep) -> PlainTextResponse:
     """Home page: same health check as /health."""
-    return await health(registry)
+    return await _health(registry)

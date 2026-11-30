@@ -1,0 +1,10 @@
+#!/usr/bin/env bash
+# Inspect CallerID_API registry lists. Usage:
+#   callerid-lists                 # summary of every list
+#   callerid-lists pending --limit 20
+#   callerid-lists whitelist --search 913
+#   callerid-lists failed --csv > failed.csv
+set -euo pipefail
+APP_DIR="${APP_DIR:-/opt/callerid-api}"
+cd "$APP_DIR"
+exec "$APP_DIR/venv/bin/python" -m callerid.cli "$@"

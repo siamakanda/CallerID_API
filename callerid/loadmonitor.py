@@ -12,6 +12,8 @@ import logging
 
 import psutil
 
+from callerid.concurrency import wait_or_stop
+
 logger = logging.getLogger(__name__)
 
 
@@ -28,11 +30,8 @@ class LoadMonitor:
     async def run(self) -> None:
         psutil.cpu_percent(None)
         while not self._stop.is_set():
-            try:
-                await asyncio.wait_for(self._stop.wait(), timeout=self.sample_seconds)
+            if await wait_or_stop(self._stop, self.sample_seconds):
                 return
-            except asyncio.TimeoutError:
-                pass
 
             try:
                 self.cpu = psutil.cpu_percent(None)

@@ -11,9 +11,8 @@ from callerid.checking.maintenance import Maintenance
 from callerid.checking.retry import RetryPolicy
 from callerid.checking.worker import BatchProcessor, CheckWorker
 from callerid.db.registry import Registry
-from callerid.models import PendingNumber, ScrapeResult
+from callerid.models import ScrapeResult
 from callerid.statuses import CHECKING, EXCLUDED, FAILED, PENDING, WHITELISTED
-
 
 # -- classification ----------------------------------------------------------
 

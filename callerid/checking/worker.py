@@ -10,6 +10,7 @@ Two responsibilities, deliberately separated:
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 import time
 from typing import Protocol
@@ -17,6 +18,7 @@ from typing import Protocol
 from callerid.checking.classification import classify
 from callerid.checking.maintenance import Maintenance
 from callerid.checking.retry import RetryPolicy
+from callerid.concurrency import wait_or_stop
 from callerid.db.registry import Registry
 from callerid.loadmonitor import LoadMonitor
 from callerid.models import PendingNumber, ScrapeResult
@@ -44,7 +46,8 @@ class BatchProcessor:
             except Exception:
                 # One bad row must never abandon the rest of the batch in ``checking``.
                 logger.exception("Failed to file result for %s", row.phone_number)
-                await self.defer(row, "internal error filing result")
+                with contextlib.suppress(Exception):
+                    await self.defer(row, "internal error filing result")
 
     async def _file(self, row: PendingNumber, result: ScrapeResult | None) -> None:
         if result is None:
@@ -106,10 +109,7 @@ class CheckWorker:
         self._stop.set()
 
     async def _sleep(self, seconds: float) -> None:
-        try:
-            await asyncio.wait_for(self._stop.wait(), timeout=seconds)
-        except asyncio.TimeoutError:
-            pass
+        await wait_or_stop(self._stop, seconds)
 
     async def run(self) -> None:
         logger.info("Background checker started")

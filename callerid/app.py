@@ -9,10 +9,12 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+import sqlite3
 import time
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
+from fastapi.responses import PlainTextResponse
 
 from callerid.checking.maintenance import Maintenance
 from callerid.checking.scraper import ScraperAdapter
@@ -20,9 +22,9 @@ from callerid.checking.worker import CheckWorker
 from callerid.db.registry import Registry
 from callerid.generation.provider_table import ProviderTable
 from callerid.generation.service import GenerationService
+from callerid.http import routes_generate, routes_inspect
 from callerid.http.middleware import RateLimitMiddleware
 from callerid.http.ratelimit import TokenBucketRateLimiter
-from callerid.http import routes_generate, routes_inspect
 from callerid.loadmonitor import LoadMonitor
 from callerid.logging_config import configure_logging
 from callerid.settings import Settings, load_settings
@@ -123,6 +125,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         openapi_url=None,
     )
     app.state.callerid = state
+
+    @app.exception_handler(sqlite3.Error)
+    async def _database_error(request, exc: sqlite3.Error) -> PlainTextResponse:
+        logger.error("Database error handling %s: %s", request.url.path, exc, exc_info=exc)
+        return PlainTextResponse("Service unavailable", status_code=503)
+
     app.add_middleware(RateLimitMiddleware)
     app.include_router(routes_generate.router)
     app.include_router(routes_inspect.router)
@@ -142,6 +150,8 @@ def main() -> None:
         port=settings.port,
         workers=1,
         log_level="info",
+        # Access logs would contain the caller's cid; nginx logs a redacted path instead.
+        access_log=False,
         # Trust proxy headers only when sitting behind nginx on the same host.
         proxy_headers=settings.host == "127.0.0.1",
     )

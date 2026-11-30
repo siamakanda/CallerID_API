@@ -6,8 +6,9 @@ application works with attributes instead of string keys.
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import Any, Mapping
+from typing import Any
 
 # Column order used by the registry's UPDATE statement.
 _RESULT_FIELDS = (
@@ -33,7 +34,7 @@ class ScrapeResult:
     scraped_at: str | None = None
 
     @classmethod
-    def from_mapping(cls, raw: Mapping[str, Any]) -> "ScrapeResult":
+    def from_mapping(cls, raw: Mapping[str, Any]) -> ScrapeResult:
         return cls(
             phone_number=str(raw.get("phone_number") or ""),
             reputation=raw.get("reputation"),

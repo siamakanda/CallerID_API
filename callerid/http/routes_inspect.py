@@ -35,9 +35,9 @@ async def stats(
 @router.get("/whitelist")
 async def whitelist(
     registry: RegistryDep,
+    _auth: AuthRequired,
     limit: int = _LIMIT,
     offset: int = _OFFSET,
-    _auth: AuthRequired = None,
 ) -> dict[str, Any]:
     return await _page(registry, WHITELISTED, limit, offset)
 
@@ -45,9 +45,9 @@ async def whitelist(
 @router.get("/excludelist")
 async def excludelist(
     registry: RegistryDep,
+    _auth: AuthRequired,
     limit: int = _LIMIT,
     offset: int = _OFFSET,
-    _auth: AuthRequired = None,
 ) -> dict[str, Any]:
     return await _page(registry, EXCLUDED, limit, offset)
 
@@ -55,9 +55,9 @@ async def excludelist(
 @router.get("/pending")
 async def pending(
     registry: RegistryDep,
+    _auth: AuthRequired,
     limit: int = _LIMIT,
     offset: int = _OFFSET,
-    _auth: AuthRequired = None,
 ) -> dict[str, Any]:
     return await _page(registry, PENDING, limit, offset)
 
@@ -65,8 +65,8 @@ async def pending(
 @router.get("/failed")
 async def failed(
     registry: RegistryDep,
+    _auth: AuthRequired,
     limit: int = _LIMIT,
     offset: int = _OFFSET,
-    _auth: AuthRequired = None,
 ) -> dict[str, Any]:
     return await _page(registry, FAILED, limit, offset)
