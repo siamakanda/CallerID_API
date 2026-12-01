@@ -28,8 +28,8 @@ A single FastAPI service with two lanes that share one process and one database.
    | unknown | return it **and** enqueue it for checking |
 
    `failed` means retries were exhausted with no verdict, so the number is unverified and must
-   not be served. `failed` is terminal and permanent — the row is never deleted, so the number is
-   never served again (lists only grow; see §5.5).
+   not be served. The row is never deleted, and `Maintenance` re-queues it for another check once
+   it has been `failed` for `CID_FAILED_REQUEUE_AFTER_SECONDS` (see §5.5).
 
 5. Return the 11-digit number as plain text.
 
@@ -210,6 +210,7 @@ happens in `__post_init__`: `cpu_low < cpu_high`, `1 ≤ batch_size ≤ 500`,
 | `CID_RATE_LIMIT_BURST` | `20` | burst allowance per IP |
 | `CID_MAINTENANCE_INTERVAL_SECONDS` | `300` | how often the worker reclaims stale claims and checkpoints the WAL |
 | `CID_FAILED_ALERT_THRESHOLD` | `50` | warn in the journal when this many numbers are in `failed` |
+| `CID_FAILED_REQUEUE_AFTER_SECONDS` | `2592000` | re-check rows `failed` for this long (30 d; `0` disables) |
 | `CID_BATCH_SIZE` | `100` | numbers per scrape call (DIDRepChecker caps at 500) |
 | `CID_IDLE_SECONDS` | `5` | worker sleep when paused or idle |
 | `CID_CPU_HIGH` | `70` | pause checking at/above this CPU % |
@@ -310,7 +311,8 @@ CREATE INDEX IF NOT EXISTS idx_registry_status ON number_registry(status);
                                                      (terminal, neither safe nor bad)
 
    stale recovery: checking ──(updated_at older than cutoff)──► pending
-   (no deletion: every terminal row is kept forever)
+   failed re-check: failed ──(older than CID_FAILED_REQUEUE_AFTER_SECONDS)──► pending
+   (no deletion: every row is kept forever; failed rows are reused, not removed)
 ```
 
 `whitelisted`, `excluded` and `failed` are terminal. `claim_batch` selects only `pending` rows
@@ -319,8 +321,9 @@ timer to lose on restart.
 
 **Why `failed` exists.** A number whose checks only ever timed out is *unknown*, not bad. Bucketing
 it with `excluded` would silently ban a number we never actually evaluated; leaving it `pending`
-forever would keep re-checking it. `failed` is the honest third option: terminal, never served
-(`/generate` skips it), and kept forever — the registry never deletes rows.
+forever would keep re-checking it on every pass. `failed` is the honest third option: never served
+(`/generate` skips it), kept forever, and re-queued for one more check after a cooldown
+(`CID_FAILED_REQUEUE_AFTER_SECONDS`) so a transient outage does not strand it permanently.
 
 **Connection strategy.** One long-lived `aiosqlite` connection with `journal_mode=WAL`,
 `synchronous=NORMAL`, `busy_timeout=5000`. All writes go through a single `asyncio.Lock`, which
@@ -468,8 +471,9 @@ the other's job.
    that dies mid-batch cannot strand rows while the process lives on.
 6. **Idempotent enqueue** — `INSERT OR IGNORE`; no duplicate queue entries.
 7. **Transient errors never become exclusions** — only a real verdict can exclude.
-8. **Permanent, bounded registry** — the number space is finite (`NPA/NXX × 1000`), every verified
-   row is kept forever, and retries stop at `CID_MAX_RETRIES`. Lists only grow; nothing is pruned.
+8. **Permanent, bounded registry** — the number space is finite (`NPA/NXX × 1000`), every row is
+   kept forever, and retries stop at `CID_MAX_RETRIES`. Lists only grow; nothing is pruned.
+   `failed` rows are re-queued for another check after a cooldown instead of being dropped.
 9. **Every route that reveals data or costs work is authenticated** — only `/health` is open.
 
 ---
@@ -666,7 +670,8 @@ was folded into `test_checker`, whose coverage grew. Tests went from 64 to 87.
 - **Rate limiting** (`http/ratelimit.py`, `http/middleware.py`): per-client-IP token bucket,
   pruned when large; `/health` exempt.
 - **Permanent registry**: numbers are never deleted from any list (whitelist, excludelist,
-  failed, pending). Growth is bounded by the finite number space, not by pruning.
+  failed, pending). Growth is bounded by the finite number space, not by pruning. Stale `failed`
+  rows are re-queued (not removed) after `CID_FAILED_REQUEUE_AFTER_SECONDS`.
 - **Retry ceiling** (`checking/retry.py`, `checking/worker.py`): after `CID_MAX_RETRIES` a number
   becomes terminal `failed` instead of retrying forever. `failed` is neither whitelisted nor
   excluded, and it is kept forever.

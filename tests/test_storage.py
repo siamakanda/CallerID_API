@@ -77,6 +77,53 @@ async def test_mark_failed_is_terminal(registry):
     assert not await registry.numbers.is_excluded("9138452432")
 
 
+async def test_requeue_stale_failed_resets_old_rows(registry):
+    await registry.numbers.enqueue_if_new("9138452432", now=0)
+    await registry.numbers.mark_failed("9138452432", "Timeout", attempts=5)
+    await registry.db.execute(
+        "UPDATE number_registry SET updated_at = ? WHERE phone_number = ?",
+        (100, "9138452432"),
+    )
+
+    # Row last touched at t=100; requeue everything older than t=200, evaluated at t=1000.
+    requeued = await registry.numbers.requeue_stale_failed(cutoff=200, now=1000)
+    assert requeued == 1
+
+    row = await registry.db.fetch_one(
+        "SELECT status, attempts, next_attempt_at FROM number_registry WHERE phone_number = ?",
+        ("9138452432",),
+    )
+    assert row["status"] == PENDING
+    assert row["attempts"] == 0
+    assert row["next_attempt_at"] == 1000
+    assert await registry.numbers.get_status("9138452432") == PENDING
+
+
+async def test_requeue_stale_failed_leaves_recent_failures(registry):
+    await registry.numbers.enqueue_if_new("9138452432", now=0)
+    await registry.numbers.mark_failed("9138452432", "Timeout", attempts=5)
+    await registry.db.execute(
+        "UPDATE number_registry SET updated_at = ? WHERE phone_number = ?",
+        (500, "9138452432"),
+    )
+
+    # Only rows older than cutoff (200) are requeued; this one (updated 500) is untouched.
+    assert await registry.numbers.requeue_stale_failed(cutoff=200, now=1000) == 0
+    assert await registry.numbers.get_status("9138452432") == FAILED
+
+
+async def test_requeue_stale_failed_ignores_non_failed_rows(registry):
+    await registry.numbers.enqueue_if_new("9138452432", now=0)
+    await registry.db.execute(
+        "UPDATE number_registry SET updated_at = ? WHERE phone_number = ?",
+        (100, "9138452432"),
+    )
+
+    # A pending (not failed) row is never touched by this sweep.
+    assert await registry.numbers.requeue_stale_failed(cutoff=200, now=1000) == 0
+    assert await registry.numbers.get_status("9138452432") == PENDING
+
+
 # -- queue -------------------------------------------------------------------
 
 

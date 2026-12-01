@@ -68,8 +68,9 @@ class Settings:
     rate_limit_rps: float
     rate_limit_burst: int
 
-    # Failed-backlog alerting (numbers are never pruned)
+    # Failed-backlog alerting and re-checking (numbers are never pruned)
     failed_alert_threshold: int
+    failed_requeue_after_seconds: float
 
     batch_size: int
     idle_seconds: float
@@ -108,6 +109,8 @@ class Settings:
             raise ValueError("rate_limit_burst must be at least 1")
         if self.failed_alert_threshold < 1:
             raise ValueError("failed_alert_threshold must be at least 1")
+        if self.failed_requeue_after_seconds < 0:
+            raise ValueError("failed_requeue_after_seconds must not be negative (0 disables)")
 
 
 def load_settings() -> Settings:
@@ -124,6 +127,7 @@ def load_settings() -> Settings:
         rate_limit_rps=_env_float("CID_RATE_LIMIT_RPS", 10.0),
         rate_limit_burst=_env_int("CID_RATE_LIMIT_BURST", 20),
         failed_alert_threshold=_env_int("CID_FAILED_ALERT_THRESHOLD", 50),
+        failed_requeue_after_seconds=_env_float("CID_FAILED_REQUEUE_AFTER_SECONDS", 2592000.0),
         batch_size=_env_int("CID_BATCH_SIZE", 100),
         idle_seconds=_env_float("CID_IDLE_SECONDS", 5.0),
         cpu_high=_env_float("CID_CPU_HIGH", 70.0),

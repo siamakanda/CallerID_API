@@ -285,3 +285,30 @@ async def test_maintenance_warns_on_failed_backlog(make_settings, registry, capl
     with caplog.at_level("WARNING"):
         await maintenance.run_if_due()
     assert any("in FAILED" in r.message for r in caplog.records)
+
+
+async def test_maintenance_requeues_stale_failed(make_settings, registry):
+    await registry.numbers.enqueue_if_new("9138452432", now=0)
+    await registry.numbers.mark_failed("9138452432", "Timeout", attempts=5)
+    await registry.db.execute(
+        "UPDATE number_registry SET updated_at = ? WHERE phone_number = ?",
+        (100, "9138452432"),
+    )
+
+    # Requeue-after of 10s, evaluated at t=1000: the row (updated 100) is stale.
+    maintenance = Maintenance(registry, make_settings(failed_requeue_after_seconds=10.0))
+    await maintenance.run_if_due(now=1000)
+    assert await registry.numbers.get_status("9138452432") == PENDING
+
+
+async def test_maintenance_requeue_disabled_when_zero(make_settings, registry):
+    await registry.numbers.enqueue_if_new("9138452432", now=0)
+    await registry.numbers.mark_failed("9138452432", "Timeout", attempts=5)
+    await registry.db.execute(
+        "UPDATE number_registry SET updated_at = ? WHERE phone_number = ?",
+        (100, "9138452432"),
+    )
+
+    maintenance = Maintenance(registry, make_settings(failed_requeue_after_seconds=0))
+    await maintenance.run_if_due(now=10_000_000)
+    assert await registry.numbers.get_status("9138452432") == FAILED

@@ -107,4 +107,6 @@ Interactive API docs are disabled in production.
 - `CID_RCK_RPS` / `CID_RCK_CONCURRENCY` control scrape pressure on RoboKiller. Lower them if you
   start seeing 429s in the logs.
 - The registry is permanent: no number is ever pruned from the whitelist, excludelist, or any
-  other list. `CID_FAILED_ALERT_THRESHOLD` only controls when a warning is logged.
+  other list. `CID_FAILED_ALERT_THRESHOLD` only controls when a warning is logged. Numbers that
+  stay `failed` for `CID_FAILED_REQUEUE_AFTER_SECONDS` are re-queued for another check (set it to
+  `0` to never re-check).

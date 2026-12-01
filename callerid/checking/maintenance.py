@@ -1,7 +1,9 @@
-"""Periodic housekeeping: reclaim stranded claims, checkpoint the WAL, warn on a failed backlog.
+"""Periodic housekeeping: reclaim stranded claims, re-check old failures, checkpoint the WAL,
+and warn on a failed backlog.
 
 The registry is permanent: numbers are never deleted — not from the whitelist, excludelist, or
-any other list. Everything here is non-destructive.
+any other list. Old ``failed`` rows are re-queued for another check rather than abandoned, but
+the row itself is always reused, never removed.
 """
 
 from __future__ import annotations
@@ -38,7 +40,22 @@ class Maintenance:
         if recovered:
             logger.warning("Recovered %d stale 'checking' rows", recovered)
 
+        await self._requeue_stale_failed(timestamp)
         await self._warn_if_failed_backlog()
+
+    async def _requeue_stale_failed(self, timestamp: float) -> None:
+        """Give old ``failed`` rows another chance; ``failed`` is unknown, not bad.
+
+        Disabled when ``failed_requeue_after_seconds`` is 0. Rows are reused, never deleted.
+        """
+        after = self.settings.failed_requeue_after_seconds
+        if after <= 0:
+            return
+        requeued = await self.registry.numbers.requeue_stale_failed(
+            cutoff=timestamp - after, now=timestamp
+        )
+        if requeued:
+            logger.info("Re-queued %d stale 'failed' rows for re-checking", requeued)
 
     async def _warn_if_failed_backlog(self) -> None:
         """Warn when many numbers have exhausted retries; usually upstream blocking, not bad data."""

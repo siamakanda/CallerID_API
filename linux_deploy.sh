@@ -98,6 +98,7 @@ CID_CSV_PATH=${APP_DIR}/callerid/data/filtered_providers.csv
 # Registry maintenance (lists are permanent — nothing is pruned)
 CID_MAINTENANCE_INTERVAL_SECONDS=300
 CID_FAILED_ALERT_THRESHOLD=50
+CID_FAILED_REQUEUE_AFTER_SECONDS=2592000
 
 # Background checker
 CID_BATCH_SIZE=100

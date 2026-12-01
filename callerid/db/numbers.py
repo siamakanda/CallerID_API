@@ -78,3 +78,19 @@ class NumberRepository:
             """,
             (FAILED, attempts, error, time.time(), number),
         )
+
+    async def requeue_stale_failed(self, cutoff: float, now: float | None = None) -> int:
+        """Return ``failed`` rows last updated before ``cutoff`` to ``pending`` (fresh budget).
+
+        ``failed`` is neither safe nor bad, so it is re-checked from time to time rather than
+        being abandoned forever. Nothing is deleted: the row is reused. Returns the row count.
+        """
+        timestamp = time.time() if now is None else now
+        return await self.db.execute(
+            """
+            UPDATE number_registry
+            SET status = ?, attempts = 0, next_attempt_at = ?, last_error = NULL, updated_at = ?
+            WHERE status = ? AND updated_at < ?
+            """,
+            (PENDING, timestamp, timestamp, FAILED, cutoff),
+        )

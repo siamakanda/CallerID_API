@@ -37,6 +37,7 @@ def make_settings(tmp_path):
             "rate_limit_rps": 1000.0,
             "rate_limit_burst": 1000,
             "failed_alert_threshold": 50,
+            "failed_requeue_after_seconds": 2592000.0,
             "batch_size": 100,
             "idle_seconds": 0.01,
             "cpu_high": 70.0,
