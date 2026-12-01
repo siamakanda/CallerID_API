@@ -4,7 +4,11 @@ The policy lives here, not in the HTTP layer, so it can be tested without a serv
 
     generate -> excluded:     discard and generate again
              -> whitelisted:  return it
+             -> failed:       never serve; skip and generate another
              -> unknown:      return it and enqueue it for checking
+
+``failed`` is terminal (retries were exhausted with no verdict), so it is never served. The row is
+kept forever — the registry never deletes numbers — so the number is never handed out again.
 """
 
 from __future__ import annotations
@@ -12,11 +16,11 @@ from __future__ import annotations
 import random
 
 from callerid.generation.provider_table import ProviderTable
-from callerid.statuses import EXCLUDED, WHITELISTED
+from callerid.statuses import EXCLUDED, FAILED, WHITELISTED
 
 
 class NoUsableNumber(RuntimeError):
-    """Raised when every candidate was excluded within the attempt budget."""
+    """Raised when no servable candidate was found within the attempt budget."""
 
 
 class StatusReader:
@@ -57,6 +61,10 @@ class GenerationService:
                 continue
             if status == WHITELISTED:
                 return dialable, "whitelisted"
+            if status == FAILED:
+                # Terminal, unverified (retries exhausted, no verdict). Never serve it and never
+                # touch its state here: just skip it. The row is permanent, so it stays skipped.
+                continue
 
             await registry.enqueue_if_new(national)
             return dialable, "new"

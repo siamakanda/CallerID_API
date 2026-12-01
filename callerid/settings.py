@@ -68,9 +68,8 @@ class Settings:
     rate_limit_rps: float
     rate_limit_burst: int
 
-    # Retention
-    retention_enabled: bool
-    excluded_retention_days: float
+    # Failed-backlog alerting (numbers are never pruned)
+    failed_alert_threshold: int
 
     batch_size: int
     idle_seconds: float
@@ -107,8 +106,8 @@ class Settings:
             raise ValueError("rate_limit_rps must be positive")
         if self.rate_limit_burst < 1:
             raise ValueError("rate_limit_burst must be at least 1")
-        if self.excluded_retention_days < 0:
-            raise ValueError("excluded_retention_days must not be negative")
+        if self.failed_alert_threshold < 1:
+            raise ValueError("failed_alert_threshold must be at least 1")
 
 
 def load_settings() -> Settings:
@@ -124,8 +123,7 @@ def load_settings() -> Settings:
         rate_limit_enabled=_env_bool("CID_RATE_LIMIT_ENABLED", True),
         rate_limit_rps=_env_float("CID_RATE_LIMIT_RPS", 10.0),
         rate_limit_burst=_env_int("CID_RATE_LIMIT_BURST", 20),
-        retention_enabled=_env_bool("CID_RETENTION_ENABLED", True),
-        excluded_retention_days=_env_float("CID_EXCLUDED_RETENTION_DAYS", 30.0),
+        failed_alert_threshold=_env_int("CID_FAILED_ALERT_THRESHOLD", 50),
         batch_size=_env_int("CID_BATCH_SIZE", 100),
         idle_seconds=_env_float("CID_IDLE_SECONDS", 5.0),
         cpu_high=_env_float("CID_CPU_HIGH", 70.0),

@@ -13,6 +13,10 @@ Decision = Literal["whitelist", "exclude", "retry"]
 POSITIVE = frozenset({"Positive"})
 
 # Verified bad, or verified to have no record at all.
+# NOTE: "Blocked" is deliberately absent. The scraper uses reputation="Blocked" to mean *our
+# request was blocked* (HTTP 403 / captcha / Cloudflare), which is a transient failure to retry —
+# not a verdict about the number. A genuinely blocked number is detected via its
+# robokiller_status field in worker._file.
 NEGATIVE = frozenset({"Negative", "Neutral", "Not Found", "No Data Available"})
 
 

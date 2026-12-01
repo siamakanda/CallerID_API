@@ -1,4 +1,8 @@
-"""Periodic housekeeping: reclaim stranded claims and apply retention."""
+"""Periodic housekeeping: reclaim stranded claims, checkpoint the WAL, warn on a failed backlog.
+
+The registry is permanent: numbers are never deleted — not from the whitelist, excludelist, or
+any other list. Everything here is non-destructive.
+"""
 
 from __future__ import annotations
 
@@ -7,7 +11,7 @@ import time
 
 from callerid.db.registry import Registry
 from callerid.settings import Settings
-from callerid.statuses import EXCLUDED, FAILED
+from callerid.statuses import FAILED
 
 logger = logging.getLogger(__name__)
 
@@ -34,14 +38,18 @@ class Maintenance:
         if recovered:
             logger.warning("Recovered %d stale 'checking' rows", recovered)
 
-        if not self.settings.retention_enabled:
-            return
+        await self._warn_if_failed_backlog()
 
-        cutoff = timestamp - self.settings.excluded_retention_days * 86400.0
-        purged = await self.registry.reports.purge_old(EXCLUDED, cutoff)
-        purged += await self.registry.reports.purge_old(FAILED, cutoff)
-        if purged:
-            logger.info("Retention purged %d old rows", purged)
+    async def _warn_if_failed_backlog(self) -> None:
+        """Warn when many numbers have exhausted retries; usually upstream blocking, not bad data."""
+        threshold = self.settings.failed_alert_threshold
+        failed = (await self.registry.reports.counts()).get(FAILED, 0)
+        if failed >= threshold:
+            logger.warning(
+                "%d numbers are in FAILED (>= %d); upstream scraping may be blocked",
+                failed,
+                threshold,
+            )
 
     async def _maintain_database(self) -> None:
         try:

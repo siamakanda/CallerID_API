@@ -14,6 +14,4 @@ FAILED = "failed"            # retries exhausted; no verdict was ever obtained
 
 ALL = frozenset({PENDING, CHECKING, WHITELISTED, EXCLUDED, FAILED})
 
-# Only these may be pruned by retention. Whitelisted numbers are kept indefinitely, and
-# pending/checking rows are live work that must not be deleted.
-PURGEABLE = frozenset({EXCLUDED, FAILED})
+# The registry is permanent: no status is ever pruned. Lists only grow.

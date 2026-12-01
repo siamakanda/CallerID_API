@@ -153,29 +153,22 @@ async def test_total_rows_and_ping(registry):
     assert await registry.reports.total_rows() == 1
 
 
-async def test_purge_old_only_touches_old_purgeable_rows(registry):
-    old = time.time() - 100 * 86400
+async def test_registry_never_deletes_rows(registry):
+    """The lists are permanent: old, terminal rows are never removed by any code path."""
+    old = time.time() - 365 * 86400
 
     await registry.numbers.enqueue_if_new("9138452432")
     await registry.numbers.save_verdict("9138452432", EXCLUDED, verdict("Negative"))
     await registry.numbers.enqueue_if_new("9138452433")
-    await registry.numbers.save_verdict("9138452433", EXCLUDED, verdict("Negative"))
+    await registry.numbers.save_verdict("9138452433", WHITELISTED, verdict())
     await registry.numbers.enqueue_if_new("9138452434")
-    await registry.numbers.save_verdict("9138452434", WHITELISTED, verdict())
+    await registry.numbers.mark_failed("9138452434", "Timeout", attempts=5)
 
     await registry.db.execute(
-        "UPDATE number_registry SET updated_at = ? WHERE phone_number = ?",
-        (old, "9138452432"),
+        "UPDATE number_registry SET updated_at = ?", (old,)
     )
 
-    purged = await registry.reports.purge_old(EXCLUDED, time.time() - 30 * 86400)
-    assert purged == 1
-    assert await registry.numbers.get_status("9138452432") is None
-    assert await registry.numbers.get_status("9138452433") == EXCLUDED
-    assert await registry.numbers.is_whitelisted("9138452434")
-
-
-@pytest.mark.parametrize("status", [WHITELISTED, PENDING, CHECKING])
-async def test_purge_refuses_non_purgeable_statuses(registry, status):
-    with pytest.raises(ValueError):
-        await registry.reports.purge_old(status, time.time())
+    assert await registry.reports.total_rows() == 3
+    assert await registry.numbers.get_status("9138452432") == EXCLUDED
+    assert await registry.numbers.is_whitelisted("9138452433")
+    assert await registry.numbers.get_status("9138452434") == FAILED

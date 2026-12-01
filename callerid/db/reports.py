@@ -1,11 +1,11 @@
-"""Aggregate reads: status counts, paged listings, and retention."""
+"""Aggregate reads: status counts and paged listings. The registry is permanent (no deletes)."""
 
 from __future__ import annotations
 
 from typing import Any
 
 from callerid.db.database import Database
-from callerid.statuses import ALL, PURGEABLE
+from callerid.statuses import ALL
 
 
 class ReportRepository:
@@ -41,22 +41,10 @@ class ReportRepository:
         )
         return [{"phone_number": row[0]} for row in rows]
 
-    async def purge_old(self, status: str, older_than: float) -> int:
-        """Delete rows in ``status`` not updated since ``older_than`` (epoch seconds)."""
-        if status not in PURGEABLE:
-            raise ValueError(
-                "Retention only applies to 'excluded' and 'failed' rows; "
-                "whitelisted numbers are kept indefinitely"
-            )
-        return await self.db.execute(
-            "DELETE FROM number_registry WHERE status = ? AND updated_at < ?",
-            (status, older_than),
-        )
-
     async def ping(self) -> bool:
         """Cheap liveness probe that actually touches the database."""
         try:
             row = await self.db.fetch_one("SELECT 1")
             return bool(row and row[0] == 1)
-        except Exception:
+        except Exception:  # noqa: BLE001 - any failure means "not alive"
             return False

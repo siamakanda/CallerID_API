@@ -24,7 +24,12 @@ A single FastAPI service with two lanes that share one process and one database.
    |---|---|
    | `excluded` | discard it, generate another candidate |
    | `whitelisted` | return it |
+   | `failed` | never serve it; skip it and generate another candidate |
    | unknown | return it **and** enqueue it for checking |
+
+   `failed` means retries were exhausted with no verdict, so the number is unverified and must
+   not be served. `failed` is terminal and permanent — the row is never deleted, so the number is
+   never served again (lists only grow; see §5.5).
 
 5. Return the 11-digit number as plain text.
 
@@ -35,8 +40,13 @@ queue growth at one number per request instead of two.
 
 1. Do nothing while the CPU is hot or any `/generate` request is in flight.
 2. Otherwise claim a batch of due `pending` numbers and send them to DIDRepChecker.
-3. File each result: `Positive` → whitelist; a real negative verdict → excludelist;
-   transient failures → back into the queue with exponential backoff.
+3. File each result: `Positive` → whitelist; a real negative verdict, or a number whose
+   `robokiller_status` is `Blocked`, → excludelist; transient failures → back into the queue
+   with exponential backoff.
+
+   Note the two senses of "blocked": `robokiller_status == "Blocked"` is a verdict *about the
+   number* and excludes it. `reputation == "Blocked"` means *our request* was blocked
+   (403/captcha/Cloudflare) — that is transient and is retried, never excluded.
 
 The point of the split: the caller-facing path never waits on reputation checks, and checks
 only consume spare capacity.
@@ -62,7 +72,7 @@ CallerID_API/
 │  │  ├─ database.py            connection, schema, write lock
 │  │  ├─ numbers.py             lookups, enqueue, verdict filing
 │  │  ├─ queue.py               claim / defer / recover
-│  │  ├─ reports.py             counts, listings, retention, ping
+│  │  ├─ reports.py             counts, listings, ping
 │  │  └─ registry.py            facade over the four repositories
 │  ├─ generation/
 │  │  ├─ provider_table.py      CSV load, area-code → state, random row
@@ -72,7 +82,7 @@ CallerID_API/
 │  │  ├─ classification.py      reputation → decision (pure)
 │  │  ├─ retry.py               RetryPolicy: budget + backoff
 │  │  ├─ worker.py              BatchProcessor + CheckWorker loop
-│  │  └─ maintenance.py         stale-claim recovery + retention
+│  │  └─ maintenance.py         stale-claim recovery + failed-backlog warning
 │  ├─ http/
 │  │  ├─ auth.py                X-API-Key dependency
 │  │  ├─ ratelimit.py           token bucket
@@ -198,9 +208,8 @@ happens in `__post_init__`: `cpu_low < cpu_high`, `1 ≤ batch_size ≤ 500`,
 | `CID_RATE_LIMIT_ENABLED` | `true` | per-IP token bucket |
 | `CID_RATE_LIMIT_RPS` | `10` | sustained requests/second per IP |
 | `CID_RATE_LIMIT_BURST` | `20` | burst allowance per IP |
-| `CID_RETENTION_ENABLED` | `true` | prune old `excluded`/`failed` rows |
-| `CID_EXCLUDED_RETENTION_DAYS` | `30` | age at which excluded/failed rows are deleted |
-| `CID_MAINTENANCE_INTERVAL_SECONDS` | `300` | how often the worker reclaims stale claims and prunes |
+| `CID_MAINTENANCE_INTERVAL_SECONDS` | `300` | how often the worker reclaims stale claims and checkpoints the WAL |
+| `CID_FAILED_ALERT_THRESHOLD` | `50` | warn in the journal when this many numbers are in `failed` |
 | `CID_BATCH_SIZE` | `100` | numbers per scrape call (DIDRepChecker caps at 500) |
 | `CID_IDLE_SECONDS` | `5` | worker sleep when paused or idle |
 | `CID_CPU_HIGH` | `70` | pause checking at/above this CPU % |
@@ -245,13 +254,17 @@ for _ in range(max_attempts):
     output, key = self.candidate(cid10)
     status = await storage.get_status(key)
     if status == "excluded":      continue            # discard, resample
+    if status == "failed":        continue            # terminal/unverified, resample
     if status == "whitelisted":   return output, "whitelisted"
     await storage.enqueue_if_new(key)                 # no-op if already known
     return output, "new"
 raise NoUsableNumber(...)                             # mapped to HTTP 503
 ```
 
-`StatusLookup` is a small `Protocol`, so tests can substitute a fake with no database.
+`resolve()` only *reads* registry state; it never mutates a row it decides not to serve.
+
+`StatusReader` names the registry slice `resolve()` needs (`get_status`, `enqueue_if_new`), so
+tests can substitute a fake with no database.
 
 **Preserved quirk.** The reference keeps only the *first* digit of the `Thousands` column
 (`thousands[0]`), which caps each NPA/NXX at 1000 possible numbers. That is intentional — it is
@@ -288,6 +301,8 @@ CREATE INDEX IF NOT EXISTS idx_registry_status ON number_registry(status);
                                  │                           ├─ Positive ─────────► whitelisted
                                  │                           ├─ Negative/Neutral/
                                  │                           │  Not Found/No Data ─► excluded
+                                 │                           ├─ robokiller_status=
+                                 │                           │  Blocked ──────────► excluded
                                  ├──── defer (backoff) ◄─────┤
                                  │                           └─ transient error
                                  │
@@ -295,7 +310,7 @@ CREATE INDEX IF NOT EXISTS idx_registry_status ON number_registry(status);
                                                      (terminal, neither safe nor bad)
 
    stale recovery: checking ──(updated_at older than cutoff)──► pending
-   retention:      excluded/failed ──(older than N days)──► deleted
+   (no deletion: every terminal row is kept forever)
 ```
 
 `whitelisted`, `excluded` and `failed` are terminal. `claim_batch` selects only `pending` rows
@@ -304,8 +319,8 @@ timer to lose on restart.
 
 **Why `failed` exists.** A number whose checks only ever timed out is *unknown*, not bad. Bucketing
 it with `excluded` would silently ban a number we never actually evaluated; leaving it `pending`
-forever would make the queue grow without bound. `failed` is the honest third option: terminal,
-never served as whitelisted, and eligible for retention.
+forever would keep re-checking it. `failed` is the honest third option: terminal, never served
+(`/generate` skips it), and kept forever — the registry never deletes rows.
 
 **Connection strategy.** One long-lived `aiosqlite` connection with `journal_mode=WAL`,
 `synchronous=NORMAL`, `busy_timeout=5000`. All writes go through a single `asyncio.Lock`, which
@@ -369,8 +384,9 @@ FINAL_BAD = {"Negative", "Neutral", "Not Found", "No Data Available"}
 and concurrency), results indexed by `phone_number`:
 
 - `Positive` → `mark_whitelisted`
-- a real negative verdict → `mark_excluded`
-- transient, or a number missing from the response → `defer`
+- a real negative verdict, or `robokiller_status == "Blocked"` → `mark_excluded`
+- transient (including `reputation == "Blocked"`, i.e. *our request* was blocked), or a number
+  missing from the response → `defer`
 
 **Backoff**
 
@@ -452,7 +468,8 @@ the other's job.
    that dies mid-batch cannot strand rows while the process lives on.
 6. **Idempotent enqueue** — `INSERT OR IGNORE`; no duplicate queue entries.
 7. **Transient errors never become exclusions** — only a real verdict can exclude.
-8. **Bounded growth** — retries stop at `CID_MAX_RETRIES`; old `excluded`/`failed` rows are pruned.
+8. **Permanent, bounded registry** — the number space is finite (`NPA/NXX × 1000`), every verified
+   row is kept forever, and retries stop at `CID_MAX_RETRIES`. Lists only grow; nothing is pruned.
 9. **Every route that reveals data or costs work is authenticated** — only `/health` is open.
 
 ---
@@ -512,7 +529,7 @@ Posture by default:
 | File | Covers |
 |---|---|
 | `test_generator.py` | phone normalization (valid/unusual/invalid, `to_national`), provider table loading and failure, area-code routing, and every `resolve()` path (new, whitelisted, skip-excluded, exhaustion) |
-| `test_storage.py` | enqueue idempotence, status predicates, verdict detail persistence, `mark_failed` terminality, claim→checking, `next_attempt_at` gating, batch limits, stale recovery (both directions), counts/listings, `total_rows`/`ping`, retention pruning and its refusals |
+| `test_storage.py` | enqueue idempotence, status predicates, verdict detail persistence, `mark_failed` terminality, claim→checking, `next_attempt_at` gating, batch limits, stale recovery (both directions), counts/listings, `total_rows`/`ping`, and that no row is ever deleted |
 | `test_checker.py` | classification of every reputation value (including case sensitivity), retry budget and backoff sequence, Positive→whitelist, Negative→exclude, transient→defer, missing result→defer, retries ending in `failed`, per-row error isolation, paused worker, scrape failure, maintenance recovery and interval gating |
 | `test_app.py` | health (including `503` when the DB is closed), generate format, invalid CID → 400, docs disabled, DNIS + generated number both enqueued, known DNIS not requeued, worker promotion, negative DNIS exclusion, stats/listings, pagination validation |
 | `test_security.py` | auth off/on, missing key → 401, wrong key → 403, valid key → 200, multiple keys, every data endpoint gated, `/health` never gated, rate limit → 429 with `Retry-After`, `/health` exempt, rate limiting disableable |
@@ -648,11 +665,11 @@ was folded into `test_checker`, whose coverage grew. Tests went from 64 to 87.
   every route except `/health`.
 - **Rate limiting** (`http/ratelimit.py`, `http/middleware.py`): per-client-IP token bucket,
   pruned when large; `/health` exempt.
-- **Retention** (`db/reports.py:purge_old`): old `excluded`/`failed` rows are deleted after
-  `CID_EXCLUDED_RETENTION_DAYS`; whitelisted rows are never pruned.
+- **Permanent registry**: numbers are never deleted from any list (whitelist, excludelist,
+  failed, pending). Growth is bounded by the finite number space, not by pruning.
 - **Retry ceiling** (`checking/retry.py`, `checking/worker.py`): after `CID_MAX_RETRIES` a number
   becomes terminal `failed` instead of retrying forever. `failed` is neither whitelisted nor
-  excluded.
+  excluded, and it is kept forever.
 - **Periodic maintenance** (`checking/maintenance.py`): stale `checking` rows are reclaimed every
   `CID_MAINTENANCE_INTERVAL_SECONDS`, not only at startup.
 - **Row-level error isolation** (`checking/worker.py:BatchProcessor`): one failing result can no

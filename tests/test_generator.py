@@ -6,7 +6,7 @@ import pytest
 
 from callerid.generation import GenerationService, NoUsableNumber, ProviderTable
 from callerid.phone import InvalidCid, normalize_cid, to_national
-from callerid.statuses import EXCLUDED, PENDING, WHITELISTED
+from callerid.statuses import EXCLUDED, FAILED, PENDING, WHITELISTED
 
 
 class FakeRegistry:
@@ -106,6 +106,32 @@ async def test_resolve_returns_whitelisted_without_enqueue(settings):
     number, outcome = await service.resolve("9138452432", registry, max_attempts=10)
     assert number == "19138452432"
     assert outcome == "whitelisted"
+    assert registry.enqueued == []
+
+
+async def test_resolve_skips_failed_and_returns_next_candidate(settings):
+    service = GenerationService(ProviderTable(settings.csv_path))
+    candidates = iter([("19138452432", "9138452432"), ("12012010000", "2012010000")])
+    service.candidate = lambda cid: next(candidates)  # type: ignore[assignment]
+    registry = FakeRegistry({"9138452432": FAILED})
+
+    number, outcome = await service.resolve("9138452432", registry, max_attempts=10)
+    # The failed number is never served and its state is untouched; a different number is used.
+    assert number == "12012010000"
+    assert outcome == "new"
+    assert registry.statuses["9138452432"] == FAILED
+    assert registry.enqueued == ["2012010000"]
+
+
+async def test_resolve_never_serves_failed_even_if_drawn_repeatedly(settings):
+    service = GenerationService(ProviderTable(settings.csv_path))
+    service.candidate = lambda cid: ("19138452432", "9138452432")  # type: ignore[assignment]
+    registry = FakeRegistry({"9138452432": FAILED})
+
+    with pytest.raises(NoUsableNumber):
+        await service.resolve("9138452432", registry, max_attempts=5)
+    # State stays FAILED throughout: no requeue/revive happened.
+    assert registry.statuses["9138452432"] == FAILED
     assert registry.enqueued == []
 
 

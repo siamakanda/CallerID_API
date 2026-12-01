@@ -109,6 +109,19 @@ async def test_negative_is_excluded(registry, settings):
     assert await registry.numbers.is_excluded("9138452432")
 
 
+async def test_robokiller_blocked_status_is_excluded(registry, settings):
+    await registry.numbers.enqueue_if_new("9138452432", now=0)
+    rows = await claim(registry)
+    processor = make_processor(registry, settings)
+
+    blocked = ScrapeResult(
+        phone_number="9138452432", reputation="Positive", robokiller_status="Blocked"
+    )
+    await processor.process(rows, {"9138452432": blocked})
+
+    assert await registry.numbers.is_excluded("9138452432")
+
+
 async def test_transient_is_deferred_not_excluded(registry, settings):
     await registry.numbers.enqueue_if_new("9138452432", now=0)
     rows = await claim(registry)
@@ -253,3 +266,22 @@ async def test_maintenance_respects_interval(registry, settings):
 
     await maintenance.run_if_due()  # too soon: must be a no-op
     assert await registry.numbers.get_status("9138452433") == CHECKING
+
+
+async def test_maintenance_warns_on_failed_backlog(make_settings, registry, caplog):
+    for i in range(3):
+        await registry.numbers.enqueue_if_new(f"913845243{i}")
+        await registry.numbers.mark_failed(f"913845243{i}", "Blocked", attempts=5)
+
+    # Default threshold (50): below it, silent.
+    maintenance = Maintenance(registry, make_settings())
+    with caplog.at_level("WARNING"):
+        await maintenance.run_if_due()
+    assert not any("in FAILED" in r.message for r in caplog.records)
+
+    # Lower the threshold via settings: now it must warn.
+    caplog.clear()
+    maintenance = Maintenance(registry, make_settings(failed_alert_threshold=1))
+    with caplog.at_level("WARNING"):
+        await maintenance.run_if_due()
+    assert any("in FAILED" in r.message for r in caplog.records)

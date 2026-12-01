@@ -106,4 +106,5 @@ Interactive API docs are disabled in production.
   can push CPU over the threshold; raise `CID_CPU_HIGH` if checking stalls for no good reason.
 - `CID_RCK_RPS` / `CID_RCK_CONCURRENCY` control scrape pressure on RoboKiller. Lower them if you
   start seeing 429s in the logs.
-- `CID_EXCLUDED_RETENTION_DAYS` bounds table growth. Whitelisted rows are never pruned.
+- The registry is permanent: no number is ever pruned from the whitelist, excludelist, or any
+  other list. `CID_FAILED_ALERT_THRESHOLD` only controls when a warning is logged.

@@ -55,6 +55,8 @@ class BatchProcessor:
             return
 
         decision = classify(result.reputation)
+        if (result.robokiller_status or "").strip() == "Blocked":
+            decision = "exclude"
         if decision == "whitelist":
             await self.registry.numbers.save_verdict(row.phone_number, WHITELISTED, result)
         elif decision == "exclude":
@@ -139,7 +141,7 @@ class CheckWorker:
         numbers = [row.phone_number for row in rows]
         try:
             results = await self.checker.check(numbers)
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - contain one batch failure, defer the rows
             logger.warning("Scrape batch failed for %d numbers: %s", len(numbers), exc)
             for row in rows:
                 await self.processor.defer(row, f"scrape failed: {exc}")

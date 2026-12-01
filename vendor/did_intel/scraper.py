@@ -4,8 +4,6 @@ Can be used as a library, from CLI, or from an API.
 """
 
 import asyncio
-import concurrent.futures
-import threading
 import aiohttp
 import random
 import time
@@ -15,7 +13,6 @@ from typing import List, Dict, Optional, Callable, Any
 from datetime import datetime
 from lxml import html
 from did_intel.cache import ReputationCache
-from did_intel.utils import clean_number
 
 # ----------------------------------------------------------------------
 # Configuration defaults
@@ -361,58 +358,29 @@ class RoboKillerScraper:
     def scrape(self,
                phone_numbers: List[str],
                progress_callback: Optional[Callable] = None) -> List[Dict[str, str]]:
-        """Synchronous wrapper – convenient for CLI."""
-        if progress_callback is not None and not asyncio.iscoroutinefunction(progress_callback):
-            async def async_cb(num, res):
-                progress_callback(num, res)
-                return True
-            cb = async_cb
+        """Synchronous wrapper – convenient for CLI.
+
+        Must not be called from within a running event loop; use ``scrape_async`` there instead.
+        Blocking on a completion from inside the loop would deadlock it, so we fail fast.
+        """
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            pass
         else:
-            cb = progress_callback
+            raise RuntimeError(
+                "scrape() cannot be called from within a running event loop; "
+                "use await scrape_async(...) instead."
+            )
 
         async def _run():
             await self.start()
             try:
-                return await self.scrape_async(phone_numbers, cb)
+                return await self.scrape_async(phone_numbers, progress_callback)
             finally:
                 await self.close()
-
-        try:
-            running = asyncio.get_running_loop()
-        except RuntimeError:
-            running = None
-
-        if running is not None:
-            future = concurrent.futures.Future()
-            def _thread():
-                loop = asyncio.new_event_loop()
-                asyncio.set_event_loop(loop)
-                try:
-                    result = loop.run_until_complete(_run())
-                    future.set_result(result)
-                except Exception as exc:
-                    future.set_exception(exc)
-                finally:
-                    loop.close()
-            thread = threading.Thread(target=_thread, daemon=True)
-            thread.start()
-            return future.result()
 
         return asyncio.run(_run())
 
 
-# ----------------------------------------------------------------------
-# Backward compatibility for existing CLI scripts
-# ----------------------------------------------------------------------
-_legacy_scraper = None
-
-
-def scrape_numbers_sync(phone_numbers: List[str],
-                        progress_callback: Optional[Callable] = None) -> List[Dict[str, str]]:
-    """Legacy synchronous wrapper (kept for compatibility)."""
-    global _legacy_scraper
-    if _legacy_scraper is None:
-        _legacy_scraper = RoboKillerScraper()
-    return _legacy_scraper.scrape(phone_numbers, progress_callback)
-
-__all__ = ["RoboKillerScraper", "scrape_numbers_sync", "DEFAULT_CONFIG"]
+__all__ = ["RoboKillerScraper", "DEFAULT_CONFIG"]

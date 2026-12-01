@@ -95,10 +95,9 @@ CID_RATE_LIMIT_BURST=20
 CID_DB_PATH=${DATA_DIR}/callerid.db
 CID_CSV_PATH=${APP_DIR}/callerid/data/filtered_providers.csv
 
-# Retention
-CID_RETENTION_ENABLED=true
-CID_EXCLUDED_RETENTION_DAYS=30
+# Registry maintenance (lists are permanent — nothing is pruned)
 CID_MAINTENANCE_INTERVAL_SECONDS=300
+CID_FAILED_ALERT_THRESHOLD=50
 
 # Background checker
 CID_BATCH_SIZE=100
