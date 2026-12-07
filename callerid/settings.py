@@ -103,10 +103,11 @@ class Settings:
                 "api_key_required is enabled but no keys are configured "
                 "(set CID_API_KEYS=key1,key2)"
             )
-        if self.rate_limit_rps <= 0:
-            raise ValueError("rate_limit_rps must be positive")
-        if self.rate_limit_burst < 1:
-            raise ValueError("rate_limit_burst must be at least 1")
+        if self.rate_limit_enabled:
+            if self.rate_limit_rps <= 0:
+                raise ValueError("rate_limit_rps must be positive")
+            if self.rate_limit_burst < 1:
+                raise ValueError("rate_limit_burst must be at least 1")
         if self.failed_alert_threshold < 1:
             raise ValueError("failed_alert_threshold must be at least 1")
         if self.failed_requeue_after_seconds < 0:

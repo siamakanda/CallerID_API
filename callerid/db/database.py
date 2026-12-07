@@ -32,9 +32,6 @@ CREATE TABLE IF NOT EXISTS number_registry (
 CREATE INDEX IF NOT EXISTS idx_registry_due
     ON number_registry(status, next_attempt_at);
 
-CREATE INDEX IF NOT EXISTS idx_registry_status
-    ON number_registry(status);
-
 CREATE INDEX IF NOT EXISTS idx_registry_status_updated
     ON number_registry(status, updated_at);
 """
@@ -66,6 +63,9 @@ class Database:
         await conn.execute("PRAGMA synchronous=NORMAL")
         await conn.execute("PRAGMA busy_timeout=5000")
         await conn.executescript(SCHEMA)
+        # Drop the redundant single-column index from earlier versions; idx_registry_status_updated
+        # already covers status-only lookups as its leftmost prefix.
+        await conn.execute("DROP INDEX IF EXISTS idx_registry_status")
         await conn.commit()
         self._conn = conn
 

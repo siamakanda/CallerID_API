@@ -35,6 +35,21 @@ def verdict(reputation: str = "Positive") -> ScrapeResult:
     )
 
 
+# -- schema ------------------------------------------------------------------
+
+
+async def test_schema_drops_redundant_status_index(registry):
+    names = {
+        row["name"]
+        for row in await registry.db.fetch_all(
+            "SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'number_registry'"
+        )
+    }
+    assert "idx_registry_status" not in names
+    assert "idx_registry_status_updated" in names
+    assert "idx_registry_due" in names
+
+
 # -- numbers -----------------------------------------------------------------
 
 
