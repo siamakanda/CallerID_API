@@ -321,9 +321,10 @@ timer to lose on restart.
 
 **Why `failed` exists.** A number whose checks only ever timed out is *unknown*, not bad. Bucketing
 it with `excluded` would silently ban a number we never actually evaluated; leaving it `pending`
-forever would keep re-checking it on every pass. `failed` is the honest third option: never served
-(`/generate` skips it), kept forever, and re-queued for one more check after a cooldown
-(`CID_FAILED_REQUEUE_AFTER_SECONDS`) so a transient outage does not strand it permanently.
+forever would keep re-checking it on every pass. `failed` is the honest third option: kept forever,
+re-queued with a fresh budget and served like a new number when the same value is generated again,
+and also re-queued after a cooldown (`CID_FAILED_REQUEUE_AFTER_SECONDS`) so a transient outage does
+not strand it permanently.
 
 **Connection strategy.** One long-lived `aiosqlite` connection with `journal_mode=WAL`,
 `synchronous=NORMAL`, `busy_timeout=5000`. All writes go through a single `asyncio.Lock`, which
@@ -618,10 +619,10 @@ area code and is never written to the registry. Only the generated caller ID (AN
 **One number per request.** Each `/generate` call enqueues only the generated caller ID (ANI), so
 queue growth tracks request volume. `enqueue_if_new` keeps repeat numbers from inflating it.
 
-**Transient errors are retried, not judged.** RoboKiller timeouts, blocks, and parse failures
-leave a number `pending` with exponential backoff up to 6 hours. Only a genuine verdict moves a
-number to the excludelist. In practice this is what keeps the app correct when RoboKiller rate
-limits us.
+**Transient errors are retried, not judged.** RoboKiller timeouts, scraper-side blocks (a
+`Blocked` reputation means *our request* was blocked), and parse failures leave a number `pending`
+with exponential backoff up to 6 hours. Only a genuine verdict — including a `robokiller_status`
+of `Blocked` — moves a number to the excludelist.
 
 **CPU is a proxy for "the server is busy answering callers".** Checking is network-bound, so CPU
 often stays low even during heavy checking. Combined with the in-flight guard, this matches the
@@ -698,6 +699,11 @@ Implemented in `callerid/app.py` with three new integration tests in `tests/test
 **DNIS is no longer checked (supersedes the entry above).** `cid` is the DNIS (dialed number) and
 is now used only to select the generation area code; only the generated caller ID (ANI) is
 enqueued for checking. This removes the second enqueue per request and saves scrape capacity.
+
+**Failed numbers are re-checked when generated again.** A `failed` row (retries exhausted, no
+verdict) is reset to `pending` with a fresh budget — and served like a new number — when the same
+value is generated again. Genuine `Blocked` verdicts (`robokiller_status`) already go to the
+excludelist; a scraper-side `Blocked` response remains a transient retry.
 
 ---
 

@@ -94,3 +94,15 @@ class NumberRepository:
             """,
             (PENDING, timestamp, timestamp, FAILED, cutoff),
         )
+
+    async def requeue_failed(self, number: str) -> bool:
+        """Reset a single ``failed`` row to ``pending`` with a fresh retry budget."""
+        rowcount = await self.db.execute(
+            """
+            UPDATE number_registry
+            SET status = ?, attempts = 0, next_attempt_at = 0, last_error = NULL, updated_at = ?
+            WHERE phone_number = ? AND status = ?
+            """,
+            (PENDING, time.time(), number, FAILED),
+        )
+        return rowcount > 0

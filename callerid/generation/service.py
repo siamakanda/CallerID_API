@@ -4,11 +4,11 @@ The policy lives here, not in the HTTP layer, so it can be tested without a serv
 
     generate -> excluded:     discard and generate again
              -> whitelisted:  return it
-             -> failed:       never serve; skip and generate another
+             -> failed:       re-queue for a fresh check and serve it like new
              -> unknown:      return it and enqueue it for checking
 
-``failed`` is terminal (retries were exhausted with no verdict), so it is never served. The row is
-kept forever — the registry never deletes numbers — so the number is never handed out again.
+``failed`` means retries were exhausted with no verdict. When such a number is generated again it
+is reset to ``pending`` (fresh budget) and served, so it can be re-evaluated.
 """
 
 from __future__ import annotations
@@ -29,6 +29,8 @@ class StatusReader:
     async def get_status(self, number: str) -> str | None: ...  # pragma: no cover
 
     async def enqueue_if_new(self, number: str) -> bool: ...  # pragma: no cover
+
+    async def requeue_failed(self, number: str) -> bool: ...  # pragma: no cover
 
 
 class GenerationService:
@@ -62,9 +64,10 @@ class GenerationService:
             if status == WHITELISTED:
                 return dialable, "whitelisted"
             if status == FAILED:
-                # Terminal, unverified (retries exhausted, no verdict). Never serve it and never
-                # touch its state here: just skip it. The row is permanent, so it stays skipped.
-                continue
+                # Retries were exhausted with no verdict. Give it another chance: reset it for a
+                # fresh check and serve it like a new number.
+                await registry.requeue_failed(national)
+                return dialable, "new"
 
             await registry.enqueue_if_new(national)
             return dialable, "new"

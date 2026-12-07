@@ -13,6 +13,7 @@ class FakeRegistry:
     def __init__(self, statuses: dict[str, str] | None = None) -> None:
         self.statuses = statuses or {}
         self.enqueued: list[str] = []
+        self.requeued: list[str] = []
 
     async def get_status(self, number: str) -> str | None:
         return self.statuses.get(number)
@@ -22,6 +23,13 @@ class FakeRegistry:
             return False
         self.statuses[number] = PENDING
         self.enqueued.append(number)
+        return True
+
+    async def requeue_failed(self, number: str) -> bool:
+        if self.statuses.get(number) != FAILED:
+            return False
+        self.statuses[number] = PENDING
+        self.requeued.append(number)
         return True
 
 
@@ -109,30 +117,16 @@ async def test_resolve_returns_whitelisted_without_enqueue(settings):
     assert registry.enqueued == []
 
 
-async def test_resolve_skips_failed_and_returns_next_candidate(settings):
-    service = GenerationService(ProviderTable(settings.csv_path))
-    candidates = iter([("19138452432", "9138452432"), ("12012010000", "2012010000")])
-    service.candidate = lambda cid: next(candidates)  # type: ignore[assignment]
-    registry = FakeRegistry({"9138452432": FAILED})
-
-    number, outcome = await service.resolve("9138452432", registry, max_attempts=10)
-    # The failed number is never served and its state is untouched; a different number is used.
-    assert number == "12012010000"
-    assert outcome == "new"
-    assert registry.statuses["9138452432"] == FAILED
-    assert registry.enqueued == ["2012010000"]
-
-
-async def test_resolve_never_serves_failed_even_if_drawn_repeatedly(settings):
+async def test_resolve_requeues_and_serves_failed_number(settings):
     service = GenerationService(ProviderTable(settings.csv_path))
     service.candidate = lambda cid: ("19138452432", "9138452432")  # type: ignore[assignment]
     registry = FakeRegistry({"9138452432": FAILED})
 
-    with pytest.raises(NoUsableNumber):
-        await service.resolve("9138452432", registry, max_attempts=5)
-    # State stays FAILED throughout: no requeue/revive happened.
-    assert registry.statuses["9138452432"] == FAILED
-    assert registry.enqueued == []
+    number, outcome = await service.resolve("9138452432", registry, max_attempts=10)
+    assert number == "19138452432"
+    assert outcome == "new"
+    assert registry.requeued == ["9138452432"]
+    assert registry.statuses["9138452432"] == PENDING
 
 
 async def test_resolve_skips_excluded_then_returns_other(settings):

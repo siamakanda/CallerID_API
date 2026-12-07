@@ -124,6 +124,28 @@ async def test_requeue_stale_failed_ignores_non_failed_rows(registry):
     assert await registry.numbers.get_status("9138452432") == PENDING
 
 
+async def test_requeue_failed_resets_single_row(registry):
+    await registry.numbers.enqueue_if_new("9138452432", now=0)
+    await registry.numbers.mark_failed("9138452432", "Blocked", attempts=5)
+
+    assert await registry.numbers.requeue_failed("9138452432") is True
+
+    row = await registry.db.fetch_one(
+        "SELECT status, attempts, next_attempt_at, last_error FROM number_registry "
+        "WHERE phone_number = ?",
+        ("9138452432",),
+    )
+    assert row["status"] == PENDING
+    assert row["attempts"] == 0
+    assert row["next_attempt_at"] == 0
+    assert row["last_error"] is None
+
+
+async def test_requeue_failed_ignores_non_failed_rows(registry):
+    await registry.numbers.enqueue_if_new("9138452432")
+    assert await registry.numbers.requeue_failed("9138452432") is False
+
+
 # -- queue -------------------------------------------------------------------
 
 
