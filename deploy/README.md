@@ -69,11 +69,22 @@ curl -o /dev/null -w '%{http_code}\n' https://cidapi.callengine.org/generate?cid
 # -> 401
 ```
 
-## 5. Backups
+## 5. Backups, growth, compaction
 
 ```bash
 echo "15 3 * * * root /opt/callerid-api/deploy/backup.sh" | sudo tee /etc/cron.d/callerid-api-backup
+echo "0 4 * * * root /opt/callerid-api/deploy/db-growth.sh" | sudo tee /etc/cron.d/callerid-api-growth
+echo "30 4 1 * * root /opt/callerid-api/deploy/vacuum.sh" | sudo tee /etc/cron.d/callerid-api-vacuum
 ```
+
+- `backup.sh` — consistent `sqlite3 .backup` snapshot with 14-day rotation. Restore steps are at
+  the top of the script.
+- `db-growth.sh` — daily one-line report (rows, 24h delta, DB/WAL size, bytes/row, free disk,
+  status breakdown) plus warnings when the registry passes `WARN_SIZE_MB` (default 5 GB) or free
+  disk drops below `WARN_DISK_PCT` (default 15%). Log: `/var/log/callerid-api-growth.log`.
+- `vacuum.sh` — **off-peak** monthly `PRAGMA optimize` + `VACUUM` + WAL truncate. VACUUM briefly
+  blocks writes and needs free disk roughly equal to the DB size, so it runs at 04:30 on the 1st.
+  Safe while the service is live (uses `busy_timeout`). Log: `/var/log/callerid-api-vacuum.log`.
 
 Restores are documented at the top of `deploy/backup.sh`.
 

@@ -241,6 +241,20 @@ PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 EOF
 chmod 644 "/etc/cron.d/${SERVICE_NAME}-backup"
 
+log "Installing growth-report and compaction crons"
+chmod +x "$APP_DIR/deploy/db-growth.sh" "$APP_DIR/deploy/vacuum.sh"
+cat > "/etc/cron.d/${SERVICE_NAME}-growth" <<EOF
+SHELL=/bin/bash
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+0 4 * * * root ${APP_DIR}/deploy/db-growth.sh >> /var/log/${SERVICE_NAME}-growth.log 2>&1
+EOF
+cat > "/etc/cron.d/${SERVICE_NAME}-vacuum" <<EOF
+SHELL=/bin/bash
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+30 4 1 * * root ${APP_DIR}/deploy/vacuum.sh >> /var/log/${SERVICE_NAME}-vacuum.log 2>&1
+EOF
+chmod 644 "/etc/cron.d/${SERVICE_NAME}-growth" "/etc/cron.d/${SERVICE_NAME}-vacuum"
+
 # --- 10. summary -------------------------------------------------------------
 log "Deployment complete"
 echo "    Service : ${SERVICE_NAME} ($(systemctl is-active "$SERVICE_NAME"))"
