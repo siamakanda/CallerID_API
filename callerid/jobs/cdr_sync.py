@@ -158,9 +158,11 @@ class CdrSyncJob:
         if not self.settings.cdr_paths.get(source.name):
             return "skipped"
 
-        per_page = self.settings.switchportal_per_page
-        resume = await self.registry.jobs.start(JOB_NAME, day, source.name, per_page)
-        page = resume + 1
+        start = await self.registry.jobs.start(
+            JOB_NAME, day, source.name, self.settings.switchportal_per_page
+        )
+        per_page = start.per_page
+        page = start.last_page + 1
 
         try:
             while True:

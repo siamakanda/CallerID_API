@@ -296,21 +296,37 @@ async def test_registry_never_deletes_rows(registry):
 
 
 async def test_job_run_resume_and_finish(registry):
-    page = await registry.jobs.start("cdr", "2026-12-08", "wireless", per_page=500)
-    assert page == 0
+    start = await registry.jobs.start("cdr", "2026-12-08", "wireless", per_page=500)
+    assert start.last_page == 0
+    assert start.per_page == 500
     await registry.jobs.set_page("cdr", "2026-12-08", "wireless", 4, PARTIAL)
 
     resume = await registry.jobs.start("cdr", "2026-12-08", "wireless", per_page=500)
-    assert resume == 4
+    assert resume.last_page == 4
+    assert resume.per_page == 500
 
     await registry.jobs.finish("cdr", "2026-12-08", "wireless", JOB_DONE)
     row = await registry.jobs.get("cdr", "2026-12-08", "wireless")
     assert row["status"] == JOB_DONE
     assert row["last_page"] == 4
 
-    # Re-running a completed day starts over.
-    assert await registry.jobs.start("cdr", "2026-12-08", "wireless", per_page=500) == 0
+    # Re-running a completed day starts over with the new page size.
+    restarted = await registry.jobs.start("cdr", "2026-12-08", "wireless", per_page=250)
+    assert restarted.last_page == 0
+    assert restarted.per_page == 250
     assert (await registry.jobs.get("cdr", "2026-12-08", "wireless"))["status"] == RUNNING
+
+
+async def test_job_run_pins_per_page_across_resume(registry):
+    await registry.jobs.start("cdr", "2026-12-08", "wireless", per_page=2)
+    await registry.jobs.set_page("cdr", "2026-12-08", "wireless", 3, PARTIAL)
+
+    resume = await registry.jobs.start("cdr", "2026-12-08", "wireless", per_page=10)
+
+    assert resume.last_page == 3
+    assert resume.per_page == 2
+    row = await registry.jobs.get("cdr", "2026-12-08", "wireless")
+    assert row["per_page"] == 2
 
 
 # -- legacy migration --------------------------------------------------------

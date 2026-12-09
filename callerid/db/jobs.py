@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import time
+from dataclasses import dataclass
 
 from callerid.db.database import Database
 
@@ -10,6 +11,14 @@ RUNNING = "running"
 PARTIAL = "partial"
 DONE = "done"
 FAILED = "failed"
+
+
+@dataclass(frozen=True)
+class JobStart:
+    """Where a run resumes and the page size pinned to that run."""
+
+    last_page: int
+    per_page: int
 
 
 class JobRepository:
@@ -22,31 +31,48 @@ class JobRepository:
             (job, day, source),
         )
 
-    async def start(self, job: str, day: str, source: str, per_page: int) -> int:
-        """Mark a run as started. Returns the page to resume from (0 for a new run)."""
+    async def start(self, job: str, day: str, source: str, per_page: int) -> JobStart:
+        """Mark a run as started and return its resume point.
+
+        The page size is pinned for the life of a run. Changing
+        ``CID_SWITCHPORTAL_PER_PAGE`` between a crash and a resume must not shift page
+        boundaries, or rows would be skipped. A completed run starts over from page 1 with the
+        new page size.
+        """
         existing = await self.get(job, day, source)
-        resume_from = 0
-        if existing is not None:
-            resume_from = existing["last_page"] if existing["status"] != DONE else 0
+        if existing is None:
+            await self.db.execute(
+                """
+                INSERT INTO job_runs
+                    (job, day, source, per_page, last_page, status, error, updated_at)
+                VALUES (?, ?, ?, ?, 0, ?, NULL, ?)
+                """,
+                (job, day, source, per_page, RUNNING, time.time()),
+            )
+            return JobStart(last_page=0, per_page=per_page)
 
-        if existing is not None and existing["status"] == DONE:
+        if existing["status"] == DONE:
             # A completed run is idempotent on re-run: start over from page 1.
-            resume_from = 0
+            await self.db.execute(
+                """
+                UPDATE job_runs
+                SET per_page = ?, last_page = 0, status = ?, error = NULL, updated_at = ?
+                WHERE job = ? AND day = ? AND source = ?
+                """,
+                (per_page, RUNNING, time.time(), job, day, source),
+            )
+            return JobStart(last_page=0, per_page=per_page)
 
+        pinned = existing["per_page"]
         await self.db.execute(
             """
-            INSERT INTO job_runs (job, day, source, per_page, last_page, status, error, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?, NULL, ?)
-            ON CONFLICT(job, day, source) DO UPDATE SET
-                per_page = excluded.per_page,
-                last_page = CASE WHEN job_runs.status = 'done' THEN 0 ELSE job_runs.last_page END,
-                status = excluded.status,
-                error = NULL,
-                updated_at = excluded.updated_at
+            UPDATE job_runs
+            SET status = ?, error = NULL, updated_at = ?
+            WHERE job = ? AND day = ? AND source = ?
             """,
-            (job, day, source, per_page, resume_from, RUNNING, time.time()),
+            (RUNNING, time.time(), job, day, source),
         )
-        return resume_from
+        return JobStart(last_page=existing["last_page"], per_page=pinned)
 
     async def set_page(
         self, job: str, day: str, source: str, last_page: int, status: str = RUNNING

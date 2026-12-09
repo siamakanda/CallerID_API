@@ -120,8 +120,8 @@ async def test_invalid_anis_are_skipped(registry, make_settings):
     assert await registry.reports.total_rows() == 1
 
 
-async def test_resumes_from_last_committed_page(registry, make_settings):
-    settings = cdr_settings(make_settings)
+async def test_resumes_from_last_committed_page_with_pinned_per_page(registry, make_settings):
+    settings = cdr_settings(make_settings, switchportal_per_page=10)
     await registry.jobs.start("cdr_sync", "2026-12-08", "wireless", 2)
     await registry.jobs.set_page("cdr_sync", "2026-12-08", "wireless", 1, PARTIAL)
 
@@ -131,6 +131,7 @@ async def test_resumes_from_last_committed_page(registry, make_settings):
     await job.run(now=FIXED)
 
     assert client.calls[0][3] == 2
+    assert client.calls[0][4] == 2  # pinned at run start, not the new setting
 
 
 async def test_priority_numbers_are_resolved_without_checking(registry, make_settings):
