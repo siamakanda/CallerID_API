@@ -50,6 +50,7 @@ class NumberBuffer:
 
     def start(self) -> None:
         if self._task is None:
+            self._stop.clear()
             self._accepting = True
             self._task = asyncio.create_task(self.run(), name="number-buffer")
 

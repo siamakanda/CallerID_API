@@ -308,8 +308,13 @@ class BlockIndex(Protocol):
 - Filing writes OR the flag and must be idempotent:
   `UPDATE numbers SET flags = flags | ?, state='done', ... WHERE number=?`.
 - One bad row must not abandon the rest of the batch.
+- A row that gained `PRIORITY` or a block bit while claimed is resolved to `done`; defer,
+  stale-claim recovery, and failed-row requeue must not put it back into `pending`.
 - Reclaim stale `checking` rows periodically and at startup (existing behavior).
 - Re-queue old `failed` rows after `CID_FAILED_REQUEUE_AFTER_SECONDS` (existing behavior).
+  The old "requeue immediately when generated again" path is intentionally gone: the hot path
+  cannot read the database. A `failed` row is still served (it is not blocked) and is
+  re-checked by the periodic maintenance pass.
 
 ---
 
