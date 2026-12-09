@@ -50,6 +50,39 @@ def _env_list(name: str, default: list[str] | None = None) -> list[str]:
     return [item.strip() for item in raw.split(",") if item.strip()]
 
 
+def _env_str_any(names: tuple[str, ...], default: str = "") -> str:
+    """First non-empty value among ``names`` (supports legacy/portal-style aliases)."""
+    for name in names:
+        value = os.environ.get(name)
+        if value:
+            return value
+    return default
+
+
+def _load_dotenv(path: Path | None = None) -> None:
+    """Load a local ``.env`` without overriding already-set environment variables.
+
+    Minimal parser: ``KEY=VALUE`` lines, optional quotes, ``#`` comments. The deploy path uses
+    systemd's ``EnvironmentFile`` instead; this exists so local development can use ``.env``.
+    """
+    env_path = path or (PROJECT_ROOT / ".env")
+    try:
+        lines = env_path.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return
+    for line in lines:
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#") or "=" not in stripped:
+            continue
+        key, _, value = stripped.partition("=")
+        key = key.strip()
+        value = value.strip()
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in "'\"":
+            value = value[1:-1]
+        if key and key not in os.environ:
+            os.environ[key] = value
+
+
 @dataclass(frozen=True)
 class Settings:
     csv_path: Path
@@ -89,6 +122,23 @@ class Settings:
     stale_claim_seconds: float
     maintenance_interval_seconds: float
 
+    # Hot-path enqueue buffer
+    buffer_max: int = 100_000
+    buffer_batch: int = 1_000
+
+    # SBC CDR sync
+    switchportal_url: str = ""
+    switchportal_token: str = ""
+    switchportal_username: str = ""
+    switchportal_password: str = ""
+    switchportal_per_page: int = 1_000
+    cdr_path_wireless: str = ""
+    cdr_path_dno: str = ""
+    cdr_path_youmail: str = ""
+    cdr_path_priority: str = ""
+    cdr_sync_hour_utc: int = 7
+    cdr_sync_deadline_minutes: int = 60
+
     def __post_init__(self) -> None:
         if not self.cpu_low < self.cpu_high:
             raise ValueError("cpu_low must be lower than cpu_high")
@@ -98,6 +148,8 @@ class Settings:
             raise ValueError("max_generate_attempts must be at least 1")
         if self.max_retries < 1:
             raise ValueError("max_retries must be at least 1")
+        if self.buffer_max < 1 or self.buffer_batch < 1:
+            raise ValueError("buffer_max and buffer_batch must be positive")
         if self.api_key_required and not self.allowed_api_keys:
             raise ValueError(
                 "api_key_required is enabled but no keys are configured "
@@ -112,10 +164,38 @@ class Settings:
             raise ValueError("failed_alert_threshold must be at least 1")
         if self.failed_requeue_after_seconds < 0:
             raise ValueError("failed_requeue_after_seconds must not be negative (0 disables)")
+        if not 0 <= self.cdr_sync_hour_utc <= 23:
+            raise ValueError("cdr_sync_hour_utc must be between 0 and 23")
+        if self.cdr_sync_deadline_minutes < 0:
+            raise ValueError("cdr_sync_deadline_minutes must not be negative")
+        if self.switchportal_per_page < 1:
+            raise ValueError("switchportal_per_page must be positive")
+
+    @property
+    def cdr_paths(self) -> dict[str, str]:
+        return {
+            "wireless": self.cdr_path_wireless,
+            "dno": self.cdr_path_dno,
+            "youmail": self.cdr_path_youmail,
+            "priority": self.cdr_path_priority,
+        }
+
+    @property
+    def cdr_auth_configured(self) -> bool:
+        return bool(self.switchportal_token) or bool(
+            self.switchportal_username and self.switchportal_password
+        )
+
+    @property
+    def cdr_sync_configured(self) -> bool:
+        return bool(self.switchportal_url) and self.cdr_auth_configured and any(
+            self.cdr_paths.values()
+        )
 
 
 def load_settings() -> Settings:
     """Build settings from the environment, applying defaults for anything unset."""
+    _load_dotenv()
     return Settings(
         csv_path=Path(_env_str("CID_CSV_PATH", str(PACKAGE_ROOT / "data" / "filtered_providers.csv"))),
         db_path=Path(_env_str("CID_DB_PATH", str(PACKAGE_ROOT / "data" / "callerid.db"))),
@@ -131,9 +211,9 @@ def load_settings() -> Settings:
         failed_requeue_after_seconds=_env_float("CID_FAILED_REQUEUE_AFTER_SECONDS", 2592000.0),
         batch_size=_env_int("CID_BATCH_SIZE", 100),
         idle_seconds=_env_float("CID_IDLE_SECONDS", 5.0),
-        cpu_high=_env_float("CID_CPU_HIGH", 70.0),
-        cpu_low=_env_float("CID_CPU_LOW", 50.0),
-        cpu_sample_seconds=_env_float("CID_CPU_SAMPLE_SECONDS", 2.0),
+        cpu_high=_env_float("CID_CPU_HIGH", 75.0),
+        cpu_low=_env_float("CID_CPU_LOW", 60.0),
+        cpu_sample_seconds=_env_float("CID_CPU_SAMPLE_SECONDS", 1.0),
         max_retries=_env_int("CID_MAX_RETRIES", 5),
         backoff_base_seconds=_env_float("CID_BACKOFF_BASE_SECONDS", 30.0),
         backoff_cap_seconds=_env_float("CID_BACKOFF_CAP_SECONDS", 21600.0),
@@ -142,4 +222,21 @@ def load_settings() -> Settings:
         rck_concurrency=_env_int("CID_RCK_CONCURRENCY", 30),
         stale_claim_seconds=_env_float("CID_STALE_CLAIM_SECONDS", 900.0),
         maintenance_interval_seconds=_env_float("CID_MAINTENANCE_INTERVAL_SECONDS", 300.0),
+        buffer_max=_env_int("CID_BUFFER_MAX", 100_000),
+        buffer_batch=_env_int("CID_BUFFER_BATCH", 1_000),
+        switchportal_url=_env_str("CID_SWITCHPORTAL_URL", ""),
+        switchportal_token=_env_str("CID_SWITCHPORTAL_TOKEN", ""),
+        switchportal_username=_env_str_any(
+            ("CID_SWITCHPORTAL_USERNAME", "PORTAL_USERNAME"), ""
+        ),
+        switchportal_password=_env_str_any(
+            ("CID_SWITCHPORTAL_PASSWORD", "PORTAL_PASSWORD"), ""
+        ),
+        switchportal_per_page=_env_int("CID_SWITCHPORTAL_PER_PAGE", 1_000),
+        cdr_path_wireless=_env_str("CID_CDR_PATH_WIRELESS", ""),
+        cdr_path_dno=_env_str("CID_CDR_PATH_DNO", ""),
+        cdr_path_youmail=_env_str("CID_CDR_PATH_YOUMAIL", ""),
+        cdr_path_priority=_env_str("CID_CDR_PATH_PRIORITY", ""),
+        cdr_sync_hour_utc=_env_int("CID_CDR_SYNC_HOUR_UTC", 7),
+        cdr_sync_deadline_minutes=_env_int("CID_CDR_SYNC_DEADLINE_MINUTES", 60),
     )

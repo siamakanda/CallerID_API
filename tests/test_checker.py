@@ -11,8 +11,12 @@ from callerid.checking.maintenance import Maintenance
 from callerid.checking.retry import RetryPolicy
 from callerid.checking.worker import BatchProcessor, CheckWorker
 from callerid.db.registry import Registry
+from callerid.flags import PRIORITY
 from callerid.models import ScrapeResult
-from callerid.statuses import CHECKING, EXCLUDED, FAILED, PENDING, WHITELISTED
+from callerid.statuses import CHECKING, DONE, FAILED, PENDING
+
+NUMBER = "9138452432"
+NUMBER_INT = 9138452432
 
 # -- classification ----------------------------------------------------------
 
@@ -90,101 +94,99 @@ async def claim(registry, now=0):
 
 
 async def test_positive_is_whitelisted(registry, settings):
-    await registry.numbers.enqueue_if_new("9138452432", now=0)
+    await registry.numbers.enqueue_if_new(NUMBER, now=0)
     rows = await claim(registry)
     processor = make_processor(registry, settings)
 
-    await processor.process(rows, {"9138452432": result("9138452432", "Positive")})
+    await processor.process(rows, {NUMBER: result(NUMBER, "Positive")})
 
-    assert await registry.numbers.is_whitelisted("9138452432")
+    assert await registry.numbers.is_whitelisted(NUMBER)
 
 
 async def test_negative_is_excluded(registry, settings):
-    await registry.numbers.enqueue_if_new("9138452432", now=0)
+    await registry.numbers.enqueue_if_new(NUMBER, now=0)
     rows = await claim(registry)
     processor = make_processor(registry, settings)
 
-    await processor.process(rows, {"9138452432": result("9138452432", "Negative")})
+    await processor.process(rows, {NUMBER: result(NUMBER, "Negative")})
 
-    assert await registry.numbers.is_excluded("9138452432")
+    assert await registry.numbers.is_excluded(NUMBER)
 
 
 async def test_robokiller_blocked_status_is_excluded(registry, settings):
-    await registry.numbers.enqueue_if_new("9138452432", now=0)
+    await registry.numbers.enqueue_if_new(NUMBER, now=0)
     rows = await claim(registry)
     processor = make_processor(registry, settings)
 
     blocked = ScrapeResult(
-        phone_number="9138452432", reputation="Positive", robokiller_status="Blocked"
+        phone_number=NUMBER, reputation="Positive", robokiller_status="Blocked"
     )
-    await processor.process(rows, {"9138452432": blocked})
+    await processor.process(rows, {NUMBER: blocked})
 
-    assert await registry.numbers.is_excluded("9138452432")
+    assert await registry.numbers.is_excluded(NUMBER)
 
 
 async def test_transient_is_deferred_not_excluded(registry, settings):
-    await registry.numbers.enqueue_if_new("9138452432", now=0)
+    await registry.numbers.enqueue_if_new(NUMBER, now=0)
     rows = await claim(registry)
     processor = make_processor(registry, settings)
 
-    await processor.process(rows, {"9138452432": result("9138452432", "Timeout")})
+    await processor.process(rows, {NUMBER: result(NUMBER, "Timeout")})
 
-    assert await registry.numbers.get_status("9138452432") == PENDING
-    assert not await registry.numbers.is_excluded("9138452432")
-    # Push past the backoff window to confirm the attempt was recorded.
+    assert await registry.numbers.get_state(NUMBER) == PENDING
+    assert not await registry.numbers.is_excluded(NUMBER)
     later = await registry.queue.claim_batch(10, now=time.time() + 100_000)
     assert later[0].attempts == 1
 
 
 async def test_missing_result_is_deferred(registry, settings):
-    await registry.numbers.enqueue_if_new("9138452432", now=0)
+    await registry.numbers.enqueue_if_new(NUMBER, now=0)
     rows = await claim(registry)
     processor = make_processor(registry, settings)
 
     await processor.process(rows, {})
 
-    assert await registry.numbers.get_status("9138452432") == PENDING
+    assert await registry.numbers.get_state(NUMBER) == PENDING
 
 
 async def test_retries_end_in_failed(registry, settings):
     processor = make_processor(registry, settings)
-    await registry.numbers.enqueue_if_new("9138452432", now=0)
+    await registry.numbers.enqueue_if_new(NUMBER, now=0)
 
     for attempt in range(settings.max_retries):
         rows = await claim(registry, now=time.time() + attempt * 1_000_000)
         assert rows, f"expected a claimable row on attempt {attempt}"
-        await processor.process(rows, {"9138452432": result("9138452432", "Timeout")})
+        await processor.process(rows, {NUMBER: result(NUMBER, "Timeout")})
 
-    assert await registry.numbers.get_status("9138452432") == FAILED
+    assert await registry.numbers.get_state(NUMBER) == FAILED
     assert await registry.queue.claim_batch(10, now=time.time() + 10**9) == []
 
 
 async def test_one_bad_row_does_not_abandon_the_batch(registry, settings, monkeypatch):
-    await registry.numbers.enqueue_if_new("9138452432", now=0)
+    await registry.numbers.enqueue_if_new(NUMBER, now=0)
     await registry.numbers.enqueue_if_new("9138452433", now=0)
     rows = await claim(registry)
     processor = make_processor(registry, settings)
 
     original = registry.numbers.save_verdict
 
-    async def boom(number, status, result):
-        if number == "9138452432":
+    async def boom(number, flag, result):
+        if number == NUMBER_INT:
             raise RuntimeError("simulated filing failure")
-        await original(number, status, result)
+        await original(number, flag, result)
 
     monkeypatch.setattr(registry.numbers, "save_verdict", boom)
 
     await processor.process(
         rows,
         {
-            "9138452432": result("9138452432", "Positive"),
+            NUMBER: result(NUMBER, "Positive"),
             "9138452433": result("9138452433", "Negative"),
         },
     )
 
-    # The failing row is requeued rather than stranded; the other is filed normally.
-    assert await registry.numbers.get_status("9138452432") == PENDING
-    assert await registry.numbers.get_status("9138452433") == EXCLUDED
+    assert await registry.numbers.get_state(NUMBER) == PENDING
+    assert await registry.numbers.is_excluded("9138452433")
 
 
 # -- worker loop -------------------------------------------------------------
@@ -211,7 +213,7 @@ class StubChecker:
 
 
 async def test_worker_does_nothing_when_paused(registry, settings):
-    await registry.numbers.enqueue_if_new("9138452432", now=0)
+    await registry.numbers.enqueue_if_new(NUMBER, now=0)
     checker = StubChecker()
     worker = CheckWorker(registry, checker, FakeLoad(paused=True), settings)
 
@@ -219,53 +221,66 @@ async def test_worker_does_nothing_when_paused(registry, settings):
     await worker.run()
 
     assert checker.calls == []
-    assert await registry.numbers.get_status("9138452432") == PENDING
+    assert await registry.numbers.get_state(NUMBER) == PENDING
 
 
 async def test_worker_scrape_failure_defers_batch(registry, settings):
-    await registry.numbers.enqueue_if_new("9138452432", now=0)
+    await registry.numbers.enqueue_if_new(NUMBER, now=0)
     worker = CheckWorker(registry, StubChecker(raiser=RuntimeError("boom")), FakeLoad(), settings)
 
     rows = await claim(registry)
     await worker._check_and_file(rows)
 
-    assert await registry.numbers.get_status("9138452432") == PENDING
+    assert await registry.numbers.get_state(NUMBER) == PENDING
 
 
 async def test_worker_files_successful_batch(registry, settings):
-    await registry.numbers.enqueue_if_new("9138452432", now=0)
+    await registry.numbers.enqueue_if_new(NUMBER, now=0)
     worker = CheckWorker(registry, StubChecker(), FakeLoad(), settings)
 
     rows = await claim(registry)
     await worker._check_and_file(rows)
 
-    assert await registry.numbers.get_status("9138452432") == WHITELISTED
+    assert await registry.numbers.is_whitelisted(NUMBER)
+
+
+async def test_priority_gained_after_claim_is_not_scraped(registry, settings):
+    await registry.numbers.enqueue_if_new(NUMBER, now=0)
+    rows = await claim(registry)
+    await registry.numbers.add_flags_many([NUMBER], PRIORITY)
+
+    checker = StubChecker()
+    worker = CheckWorker(registry, checker, FakeLoad(), settings)
+    await worker._check_and_file(rows)
+
+    assert checker.calls == []
+    assert await registry.numbers.get_state(NUMBER) == DONE
 
 
 # -- maintenance -------------------------------------------------------------
 
 
 async def test_maintenance_recovers_stale_claims(registry, settings):
-    await registry.numbers.enqueue_if_new("9138452432", now=0)
+    await registry.numbers.enqueue_if_new(NUMBER, now=0)
     await claim(registry, now=0)
-    assert await registry.numbers.get_status("9138452432") == CHECKING
+    assert await registry.numbers.get_state(NUMBER) == CHECKING
 
     maintenance = Maintenance(registry, settings)
     await maintenance.run_if_due()
 
-    assert await registry.numbers.get_status("9138452432") == PENDING
+    assert await registry.numbers.get_state(NUMBER) == PENDING
 
 
 async def test_maintenance_respects_interval(registry, settings):
     maintenance = Maintenance(registry, settings)
-    await maintenance.run_if_due()  # first call arms the interval timer
+    await maintenance.run_if_due()
 
     await registry.numbers.enqueue_if_new("9138452433", now=0)
     await claim(registry, now=0)
-    assert await registry.numbers.get_status("9138452433") == CHECKING
+    assert await registry.numbers.get_state("9138452433") == CHECKING
 
-    await maintenance.run_if_due()  # too soon: must be a no-op
-    assert await registry.numbers.get_status("9138452433") == CHECKING
+    await maintenance.run_if_due()
+    assert await registry.numbers.get_state("9138452433") == CHECKING
 
 
 async def test_maintenance_warns_on_failed_backlog(make_settings, registry, caplog):
@@ -273,13 +288,11 @@ async def test_maintenance_warns_on_failed_backlog(make_settings, registry, capl
         await registry.numbers.enqueue_if_new(f"913845243{i}")
         await registry.numbers.mark_failed(f"913845243{i}", "Blocked", attempts=5)
 
-    # Default threshold (50): below it, silent.
     maintenance = Maintenance(registry, make_settings())
     with caplog.at_level("WARNING"):
         await maintenance.run_if_due()
     assert not any("in FAILED" in r.message for r in caplog.records)
 
-    # Lower the threshold via settings: now it must warn.
     caplog.clear()
     maintenance = Maintenance(registry, make_settings(failed_alert_threshold=1))
     with caplog.at_level("WARNING"):
@@ -288,27 +301,24 @@ async def test_maintenance_warns_on_failed_backlog(make_settings, registry, capl
 
 
 async def test_maintenance_requeues_stale_failed(make_settings, registry):
-    await registry.numbers.enqueue_if_new("9138452432", now=0)
-    await registry.numbers.mark_failed("9138452432", "Timeout", attempts=5)
+    await registry.numbers.enqueue_if_new(NUMBER, now=0)
+    await registry.numbers.mark_failed(NUMBER, "Timeout", attempts=5)
     await registry.db.execute(
-        "UPDATE number_registry SET updated_at = ? WHERE phone_number = ?",
-        (100, "9138452432"),
+        "UPDATE numbers SET updated_at = ? WHERE number = ?", (100, NUMBER_INT)
     )
 
-    # Requeue-after of 10s, evaluated at t=1000: the row (updated 100) is stale.
     maintenance = Maintenance(registry, make_settings(failed_requeue_after_seconds=10.0))
     await maintenance.run_if_due(now=1000)
-    assert await registry.numbers.get_status("9138452432") == PENDING
+    assert await registry.numbers.get_state(NUMBER) == PENDING
 
 
 async def test_maintenance_requeue_disabled_when_zero(make_settings, registry):
-    await registry.numbers.enqueue_if_new("9138452432", now=0)
-    await registry.numbers.mark_failed("9138452432", "Timeout", attempts=5)
+    await registry.numbers.enqueue_if_new(NUMBER, now=0)
+    await registry.numbers.mark_failed(NUMBER, "Timeout", attempts=5)
     await registry.db.execute(
-        "UPDATE number_registry SET updated_at = ? WHERE phone_number = ?",
-        (100, "9138452432"),
+        "UPDATE numbers SET updated_at = ? WHERE number = ?", (100, NUMBER_INT)
     )
 
     maintenance = Maintenance(registry, make_settings(failed_requeue_after_seconds=0))
     await maintenance.run_if_due(now=10_000_000)
-    assert await registry.numbers.get_status("9138452432") == FAILED
+    assert await registry.numbers.get_state(NUMBER) == FAILED

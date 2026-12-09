@@ -9,6 +9,8 @@ from callerid.db.registry import Registry
 from callerid.generation.service import NoUsableNumber
 from callerid.http.deps import (
     AuthRequired,
+    BlockIndexDep,
+    BufferDep,
     GeneratorDep,
     LoadDep,
     MaxAttemptsDep,
@@ -22,8 +24,9 @@ router = APIRouter()
 @router.get("/generate", response_class=PlainTextResponse)
 async def generate(
     cid: str,
-    registry: RegistryDep,
     generator: GeneratorDep,
+    block_index: BlockIndexDep,
+    buffer: BufferDep,
     load: LoadDep,
     max_attempts: MaxAttemptsDep,
     _auth: AuthRequired,
@@ -35,10 +38,9 @@ async def generate(
 
     load.note_request(1)
     try:
-        # Only the generated caller ID (ANI) is checked. The DNIS from ``cid`` is used solely
-        # to bias generation and is never enqueued.
-        number, _outcome = await generator.resolve(national, registry.numbers, max_attempts)
-        return number
+        # No database access on this path: the in-memory index filters candidates and the
+        # buffer accepts the accepted number without blocking.
+        return generator.resolve(national, block_index, buffer, max_attempts)
     except NoUsableNumber:
         raise HTTPException(status_code=503, detail="No usable number available") from None
     finally:

@@ -111,6 +111,24 @@ point an uptime monitor at it.
 
 Interactive API docs are disabled in production.
 
+## CDR sync
+
+When `CID_SWITCHPORTAL_URL` and at least one `CID_CDR_PATH_*` are set, a daily job imports the
+previous UTC day (07:00 by default, `CID_CDR_SYNC_HOUR_UTC`):
+
+- `wireless` → WIRELESS, `dno` → DNO, `youmail` → YOUMAIL (all block serving)
+- `priority` → PRIORITY (keeps normal ordering; skips RoboKiller checks)
+
+Credentials are HTTP Basic: `CID_SWITCHPORTAL_USERNAME` / `CID_SWITCHPORTAL_PASSWORD`
+(`PORTAL_USERNAME` / `PORTAL_PASSWORD` also work), or `CID_SWITCHPORTAL_TOKEN` for a bearer
+token. Progress is recorded in `job_runs`, so a crashed run resumes at the next page and a
+re-run is idempotent. Endpoint paths must come from the portal documentation — do not guess.
+Leave the URL empty to disable the job.
+
+**Cutover note:** the new schema migration renames `number_registry` to
+`number_registry_legacy`. Stop the old service before starting this build against the same
+database, and take a backup first. Never run old and new code against one DB at the same time.
+
 ## Tuning notes
 
 - `CID_CPU_HIGH`/`CID_CPU_LOW` gate the background checker. On a shared VPS, noisy neighbours

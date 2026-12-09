@@ -1,35 +1,28 @@
-"""Tests for phone normalization, the provider table, and the serving policy."""
+"""Tests for phone normalization, the provider table, range sampling, and serving policy."""
 
 from __future__ import annotations
 
 import pytest
 
+from callerid.db.block_index import BlockIndex
 from callerid.generation import GenerationService, NoUsableNumber, ProviderTable
-from callerid.phone import InvalidCid, normalize_cid, to_national
-from callerid.statuses import EXCLUDED, FAILED, PENDING, WHITELISTED
+from callerid.generation.ranges import RangeTable
+from callerid.phone import (
+    InvalidCid,
+    format_dialable,
+    format_national,
+    normalize_cid,
+    to_national,
+    to_number,
+)
 
 
-class FakeRegistry:
-    def __init__(self, statuses: dict[str, str] | None = None) -> None:
-        self.statuses = statuses or {}
-        self.enqueued: list[str] = []
-        self.requeued: list[str] = []
+class FakeBuffer:
+    def __init__(self) -> None:
+        self.numbers: list[int] = []
 
-    async def get_status(self, number: str) -> str | None:
-        return self.statuses.get(number)
-
-    async def enqueue_if_new(self, number: str) -> bool:
-        if number in self.statuses:
-            return False
-        self.statuses[number] = PENDING
-        self.enqueued.append(number)
-        return True
-
-    async def requeue_failed(self, number: str) -> bool:
-        if self.statuses.get(number) != FAILED:
-            return False
-        self.statuses[number] = PENDING
-        self.requeued.append(number)
+    def put(self, number: int) -> bool:
+        self.numbers.append(number)
         return True
 
 
@@ -60,7 +53,32 @@ def test_to_national_strips_country_code():
     assert to_national("9138452432") == "9138452432"
 
 
-# -- provider table ---------------------------------------------------------
+@pytest.mark.parametrize(
+    "raw,expected",
+    [
+        ("19138452432", 9138452432),
+        ("9138452432", 9138452432),
+        ("+1 (913) 845-2432", 9138452432),
+        (9138452432, 9138452432),
+    ],
+)
+def test_to_number_returns_canonical_int(raw, expected):
+    assert to_number(raw) == expected
+
+
+@pytest.mark.parametrize("raw", ["0123456789", "1123456789", 123, "abc"])
+def test_to_number_rejects_invalid_npa(raw):
+    with pytest.raises(InvalidCid):
+        to_number(raw)
+
+
+def test_format_helpers_round_trip():
+    assert format_national(9138452432) == "9138452432"
+    assert format_dialable(9138452432) == "19138452432"
+    assert to_number(format_dialable(9138452432)) == 9138452432
+
+
+# -- provider table ----------------------------------------------------------
 
 
 def test_provider_table_loads_rows(settings):
@@ -80,17 +98,33 @@ def test_rows_for_known_and_unknown_area_codes(settings):
     assert len(table.rows_for_area_code("999")) == 3
 
 
-# -- serving policy ---------------------------------------------------------
+# -- range sampling ----------------------------------------------------------
+
+
+def test_range_table_biases_to_the_dnis_state(settings):
+    table = ProviderTable(settings.csv_path)
+    ranges = RangeTable(table)
+    for _ in range(100):
+        assert ranges.sample("913") in table.by_state["KS"]
+
+
+def test_range_table_unknown_area_uses_all_rows(settings):
+    table = ProviderTable(settings.csv_path)
+    ranges = RangeTable(table)
+    assert ranges.sample("999") in table.all_rows
+
+
+# -- serving policy ----------------------------------------------------------
 
 
 def test_candidate_format_and_state(settings):
     service = GenerationService(ProviderTable(settings.csv_path))
-    dialable, national = service.candidate("9138452432")
+    dialable, number = service.candidate("9138452432")
     assert dialable.startswith("1")
     assert len(dialable) == 11
-    assert national == dialable[1:]
-    assert len(national) == 10
-    assert national[:3] == "913"
+    assert isinstance(number, int)
+    assert dialable == format_dialable(number)
+    assert str(number).startswith("913")
 
 
 def test_candidate_unknown_area_falls_back_to_all_rows(settings):
@@ -99,52 +133,36 @@ def test_candidate_unknown_area_falls_back_to_all_rows(settings):
     assert len(dialable) == 11
 
 
-async def test_resolve_returns_and_enqueues_new_number(settings):
+def test_resolve_returns_and_buffers_new_number(settings):
     service = GenerationService(ProviderTable(settings.csv_path))
-    registry = FakeRegistry()
-    number, outcome = await service.resolve("9138452432", registry, max_attempts=10)
-    assert outcome == "new"
-    assert registry.enqueued == [number[1:]]
+    service.candidate = lambda cid: ("19138452432", 9138452432)  # type: ignore[assignment]
+    buffer = FakeBuffer()
 
+    number = service.resolve("9138452432", BlockIndex(), buffer, max_attempts=10)
 
-async def test_resolve_returns_whitelisted_without_enqueue(settings):
-    service = GenerationService(ProviderTable(settings.csv_path))
-    service.candidate = lambda cid: ("19138452432", "9138452432")  # type: ignore[assignment]
-    registry = FakeRegistry({"9138452432": WHITELISTED})
-    number, outcome = await service.resolve("9138452432", registry, max_attempts=10)
     assert number == "19138452432"
-    assert outcome == "whitelisted"
-    assert registry.enqueued == []
+    assert buffer.numbers == [9138452432]
 
 
-async def test_resolve_requeues_and_serves_failed_number(settings):
+def test_resolve_skips_blocked_then_returns_other(settings):
     service = GenerationService(ProviderTable(settings.csv_path))
-    service.candidate = lambda cid: ("19138452432", "9138452432")  # type: ignore[assignment]
-    registry = FakeRegistry({"9138452432": FAILED})
-
-    number, outcome = await service.resolve("9138452432", registry, max_attempts=10)
-    assert number == "19138452432"
-    assert outcome == "new"
-    assert registry.requeued == ["9138452432"]
-    assert registry.statuses["9138452432"] == PENDING
-
-
-async def test_resolve_skips_excluded_then_returns_other(settings):
-    service = GenerationService(ProviderTable(settings.csv_path))
-    candidates = iter([("19138452432", "9138452432"), ("12012010000", "2012010000")])
+    candidates = iter([("19138452432", 9138452432), ("12012010000", 2012010000)])
     service.candidate = lambda cid: next(candidates)  # type: ignore[assignment]
-    registry = FakeRegistry({"9138452432": EXCLUDED})
+    buffer = FakeBuffer()
 
-    number, outcome = await service.resolve("9138452432", registry, max_attempts=10)
+    number = service.resolve(
+        "9138452432", BlockIndex([9138452432]), buffer, max_attempts=10
+    )
+
     assert number == "12012010000"
-    assert outcome == "new"
-    assert registry.enqueued == ["2012010000"]
+    assert buffer.numbers == [2012010000]
 
 
-async def test_resolve_exhaustion(settings):
+def test_resolve_exhaustion(settings):
     service = GenerationService(ProviderTable(settings.csv_path))
-    service.candidate = lambda cid: ("12223334444", "2223334444")  # type: ignore[assignment]
-    registry = FakeRegistry({"2223334444": EXCLUDED})
+    service.candidate = lambda cid: ("12223334444", 2223334444)  # type: ignore[assignment]
+    buffer = FakeBuffer()
+
     with pytest.raises(NoUsableNumber):
-        await service.resolve("9138452432", registry, max_attempts=3)
-    assert registry.enqueued == []
+        service.resolve("9138452432", BlockIndex([2223334444]), buffer, max_attempts=3)
+    assert buffer.numbers == []

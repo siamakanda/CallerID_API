@@ -1,0 +1,195 @@
+"""Tests for the resumable SBC CDR sync job."""
+
+from __future__ import annotations
+
+from datetime import UTC, datetime
+
+import pytest
+
+from callerid.db.jobs import FAILED, PARTIAL
+from callerid.db.registry import Registry
+from callerid.flags import BLOCK_MASK, PRIORITY, WIRELESS
+from callerid.jobs.cdr_sync import CdrSyncJob, normalize_records, previous_utc_day
+from callerid.statuses import DONE
+
+FIXED = datetime(2026, 12, 9, 6, 30, tzinfo=UTC)
+
+
+class FakeClient:
+    def __init__(self, pages=None, raiser: Exception | None = None) -> None:
+        self.pages = pages or {}
+        self.raiser = raiser
+        self.calls: list[tuple[str, str, str, int, int]] = []
+
+    def fetch_page(self, source, dt_from, dt_to, page, per_page):
+        self.calls.append((source, dt_from, dt_to, page, per_page))
+        if self.raiser:
+            raise self.raiser
+        return self.pages.get(source, {}).get(page, [])
+
+    def close(self):
+        return None
+
+
+class FakeLoad:
+    def __init__(self, paused: bool = False) -> None:
+        self.paused = paused
+
+    def should_pause(self) -> bool:
+        return self.paused
+
+
+@pytest.fixture
+async def registry(tmp_path):
+    instance = Registry(tmp_path / "cdr.db")
+    await instance.open()
+    try:
+        yield instance
+    finally:
+        await instance.close()
+
+
+def cdr_settings(make_settings, **overrides):
+    base = {
+        "switchportal_url": "https://portal.test",
+        "switchportal_username": "user",
+        "switchportal_password": "pass",
+        "switchportal_per_page": 2,
+        "cdr_path_wireless": "/cdr/wireless",
+    }
+    base.update(overrides)
+    return make_settings(**base)
+
+
+def test_previous_utc_day_window():
+    day, dt_from, dt_to = previous_utc_day(FIXED)
+    assert day == "2026-12-08"
+    assert dt_from == "2026-12-08T00:00:00Z"
+    assert dt_to == "2026-12-09T00:00:00Z"
+
+
+def test_normalize_records_accepts_common_fields_and_counts_invalid():
+    numbers, skipped = normalize_records(
+        [
+            {"ani": "19138452432"},
+            {"phone_number": "9138452432"},
+            {"caller_id": "123"},
+            {},
+        ]
+    )
+    assert numbers == [9138452432, 9138452432]
+    assert skipped == 2
+
+
+async def test_paginates_flags_and_marks_the_run_done(registry, make_settings):
+    settings = cdr_settings(make_settings)
+    pages = {
+        "wireless": {
+            1: [{"ani": "19138452432"}, {"ani": "2015550100"}],
+            2: [{"ani": "2025550177"}],
+            3: [],
+        }
+    }
+    client = FakeClient(pages)
+    job = CdrSyncJob(registry, client, settings, FakeLoad())
+
+    results = await job.run(now=FIXED)
+
+    assert results == {"wireless": "done", "dno": "skipped", "youmail": "skipped", "priority": "skipped"}
+    assert [call[3] for call in client.calls] == [1, 2, 3]
+    assert client.calls[0][1] == "2026-12-08T00:00:00Z"
+    assert client.calls[0][2] == "2026-12-09T00:00:00Z"
+
+    for number in ("9138452432", "2015550100", "2025550177"):
+        assert (await registry.numbers.get_flags(number)) & WIRELESS
+        assert await registry.numbers.get_state(number) == DONE
+
+    run = await registry.jobs.get("cdr_sync", "2026-12-08", "wireless")
+    assert run["status"] == "done"
+    assert run["last_page"] == 2
+
+
+async def test_invalid_anis_are_skipped(registry, make_settings):
+    settings = cdr_settings(make_settings)
+    client = FakeClient({"wireless": {1: [{"ani": "123"}, {"ani": "9138452432"}], 2: []}})
+    job = CdrSyncJob(registry, client, settings, FakeLoad())
+
+    await job.run(now=FIXED)
+
+    assert await registry.numbers.get_flags("9138452432") == WIRELESS
+    assert await registry.reports.total_rows() == 1
+
+
+async def test_resumes_from_last_committed_page(registry, make_settings):
+    settings = cdr_settings(make_settings)
+    await registry.jobs.start("cdr_sync", "2026-12-08", "wireless", 2)
+    await registry.jobs.set_page("cdr_sync", "2026-12-08", "wireless", 1, PARTIAL)
+
+    client = FakeClient({"wireless": {2: [{"ani": "9138452432"}], 3: []}})
+    job = CdrSyncJob(registry, client, settings, FakeLoad())
+
+    await job.run(now=FIXED)
+
+    assert client.calls[0][3] == 2
+
+
+async def test_priority_numbers_are_resolved_without_checking(registry, make_settings):
+    settings = cdr_settings(
+        make_settings, cdr_path_wireless="", cdr_path_priority="/cdr/priority"
+    )
+    client = FakeClient({"priority": {1: [{"ani": "9138452432"}], 2: []}})
+    job = CdrSyncJob(registry, client, settings, FakeLoad())
+
+    results = await job.run(now=FIXED)
+
+    assert results["priority"] == "done"
+    assert await registry.numbers.get_flags("9138452432") == PRIORITY
+    assert await registry.numbers.get_state("9138452432") == DONE
+    assert await registry.queue.claim_batch(10) == []
+
+
+async def test_rerun_is_idempotent_and_never_clears_flags(registry, make_settings):
+    settings = cdr_settings(make_settings)
+    client = FakeClient({"wireless": {1: [{"ani": "9138452432"}], 2: []}})
+    job = CdrSyncJob(registry, client, settings, FakeLoad())
+
+    await job.run(now=FIXED)
+    await job.run(now=FIXED)
+
+    assert await registry.numbers.get_flags("9138452432") == WIRELESS
+    assert await registry.reports.total_rows() == 1
+
+
+async def test_high_load_at_deadline_returns_partial(registry, make_settings):
+    settings = cdr_settings(make_settings)
+    client = FakeClient({"wireless": {1: [{"ani": "9138452432"}], 2: []}})
+    job = CdrSyncJob(registry, client, settings, FakeLoad(paused=True))
+
+    results = await job.run(now=FIXED, deadline_minutes=0)
+
+    assert results["wireless"] == "partial"
+    assert client.calls == []
+    run = await registry.jobs.get("cdr_sync", "2026-12-08", "wireless")
+    assert run["status"] == PARTIAL
+
+
+async def test_client_failure_marks_the_run_failed(registry, make_settings):
+    settings = cdr_settings(make_settings)
+    client = FakeClient(raiser=RuntimeError("portal down"))
+    job = CdrSyncJob(registry, client, settings, FakeLoad())
+
+    results = await job.run(now=FIXED)
+
+    assert results["wireless"] == "failed"
+    run = await registry.jobs.get("cdr_sync", "2026-12-08", "wireless")
+    assert run["status"] == FAILED
+    assert "portal down" in run["error"]
+
+
+async def test_unconfigured_job_returns_empty(registry, make_settings):
+    job = CdrSyncJob(registry, FakeClient(), make_settings(), FakeLoad())
+    assert await job.run() == {}
+
+
+def test_block_mask_covers_all_cdr_block_sources():
+    assert WIRELESS & BLOCK_MASK

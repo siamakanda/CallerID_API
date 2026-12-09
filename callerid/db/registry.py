@@ -9,6 +9,7 @@ from __future__ import annotations
 from pathlib import Path
 
 from callerid.db.database import Database
+from callerid.db.jobs import JobRepository
 from callerid.db.numbers import NumberRepository
 from callerid.db.queue import QueueRepository
 from callerid.db.reports import ReportRepository
@@ -20,6 +21,7 @@ class Registry:
         self.numbers = NumberRepository(self.db)
         self.queue = QueueRepository(self.db)
         self.reports = ReportRepository(self.db)
+        self.jobs = JobRepository(self.db)
 
     async def open(self) -> None:
         await self.db.connect()

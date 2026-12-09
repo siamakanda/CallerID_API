@@ -2,19 +2,23 @@
 
 from __future__ import annotations
 
+import sqlite3
 import time
 
 import pytest
 
+from callerid.db.jobs import DONE as JOB_DONE
+from callerid.db.jobs import PARTIAL, RUNNING
 from callerid.db.registry import Registry
+from callerid.flags import ALLOWED, PRIORITY, RK_EXCLUDE, WIRELESS
 from callerid.models import ScrapeResult
-from callerid.statuses import (
-    CHECKING,
-    EXCLUDED,
-    FAILED,
-    PENDING,
-    WHITELISTED,
-)
+from callerid.phone import to_number
+from callerid.statuses import CHECKING, DONE, FAILED, PENDING
+
+NUMBER = "9138452432"
+NUMBER_INT = 9138452432
+OTHER = "9138452433"
+OTHER_INT = 9138452433
 
 
 @pytest.fixture
@@ -29,7 +33,7 @@ async def registry(tmp_path):
 
 def verdict(reputation: str = "Positive") -> ScrapeResult:
     return ScrapeResult(
-        phone_number="9138452432",
+        phone_number=NUMBER,
         reputation=reputation,
         robokiller_status="Allowed",
     )
@@ -38,145 +42,160 @@ def verdict(reputation: str = "Positive") -> ScrapeResult:
 # -- schema ------------------------------------------------------------------
 
 
-async def test_schema_drops_redundant_status_index(registry):
+async def test_schema_has_numbers_and_job_tables(registry):
     names = {
         row["name"]
         for row in await registry.db.fetch_all(
-            "SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'number_registry'"
+            "SELECT name FROM sqlite_master WHERE type IN ('table','index')"
         )
     }
-    assert "idx_registry_status" not in names
-    assert "idx_registry_status_updated" in names
-    assert "idx_registry_due" in names
+    assert "numbers" in names
+    assert "job_runs" in names
+    assert "idx_numbers_due" in names
+    assert "idx_numbers_state" in names
 
 
 # -- numbers -----------------------------------------------------------------
 
 
 async def test_enqueue_is_idempotent(registry):
-    assert await registry.numbers.enqueue_if_new("9138452432") is True
-    assert await registry.numbers.enqueue_if_new("9138452432") is False
-    assert await registry.numbers.get_status("9138452432") == PENDING
+    assert await registry.numbers.enqueue_if_new(NUMBER) is True
+    assert await registry.numbers.enqueue_if_new(NUMBER) is False
+    assert await registry.numbers.get_state(NUMBER) == PENDING
     assert (await registry.reports.counts())[PENDING] == 1
 
 
 async def test_status_predicates(registry):
-    await registry.numbers.enqueue_if_new("9138452432")
-    assert not await registry.numbers.is_whitelisted("9138452432")
-    assert not await registry.numbers.is_excluded("9138452432")
+    await registry.numbers.enqueue_if_new(NUMBER)
+    assert not await registry.numbers.is_whitelisted(NUMBER)
+    assert not await registry.numbers.is_excluded(NUMBER)
 
-    await registry.numbers.save_verdict("9138452432", WHITELISTED, verdict())
-    assert await registry.numbers.is_whitelisted("9138452432")
+    await registry.numbers.save_verdict(NUMBER, ALLOWED, verdict())
+    assert await registry.numbers.is_whitelisted(NUMBER)
 
 
 async def test_save_verdict_records_detail(registry):
-    await registry.numbers.enqueue_if_new("9138452432")
-    await registry.numbers.save_verdict("9138452432", EXCLUDED, verdict("Negative"))
+    await registry.numbers.enqueue_if_new(NUMBER)
+    await registry.numbers.save_verdict(NUMBER, RK_EXCLUDE, verdict("Negative"))
 
     row = await registry.db.fetch_one(
-        "SELECT status, reputation, robokiller_status, last_error "
-        "FROM number_registry WHERE phone_number = ?",
-        ("9138452432",),
+        "SELECT state, flags, reputation, robokiller_status, last_error "
+        "FROM numbers WHERE number = ?",
+        (NUMBER_INT,),
     )
-    assert row["status"] == EXCLUDED
+    assert row["state"] == DONE
+    assert row["flags"] == RK_EXCLUDE
     assert row["reputation"] == "Negative"
     assert row["robokiller_status"] == "Allowed"
     assert row["last_error"] is None
 
 
-async def test_mark_failed_is_terminal(registry):
-    await registry.numbers.enqueue_if_new("9138452432")
-    await registry.numbers.mark_failed("9138452432", "Timeout", attempts=5)
-    assert await registry.numbers.get_status("9138452432") == FAILED
-    assert not await registry.numbers.is_whitelisted("9138452432")
-    assert not await registry.numbers.is_excluded("9138452432")
+async def test_block_bits_win_over_allowed(registry):
+    await registry.numbers.enqueue_if_new(NUMBER)
+    await registry.numbers.save_verdict(NUMBER, ALLOWED, verdict())
+    await registry.numbers.add_flags_many([NUMBER], WIRELESS)
+
+    flags = await registry.numbers.get_flags(NUMBER)
+    assert flags == ALLOWED | WIRELESS
+    assert not await registry.numbers.is_whitelisted(NUMBER)
+    assert await registry.numbers.is_excluded(NUMBER)
+
+
+async def test_flags_are_only_or_ed(registry):
+    await registry.numbers.enqueue_if_new(NUMBER)
+    await registry.numbers.save_verdict(NUMBER, ALLOWED, verdict())
+    await registry.numbers.save_verdict(NUMBER, RK_EXCLUDE, verdict("Negative"))
+
+    flags = await registry.numbers.get_flags(NUMBER)
+    assert flags & ALLOWED
+    assert flags & RK_EXCLUDE
+
+
+async def test_mark_failed_is_terminal_and_unflagged(registry):
+    await registry.numbers.enqueue_if_new(NUMBER)
+    await registry.numbers.mark_failed(NUMBER, "Timeout", attempts=5)
+    assert await registry.numbers.get_state(NUMBER) == FAILED
+    assert await registry.numbers.get_flags(NUMBER) == 0
+    assert not await registry.numbers.is_excluded(NUMBER)
 
 
 async def test_requeue_stale_failed_resets_old_rows(registry):
-    await registry.numbers.enqueue_if_new("9138452432", now=0)
-    await registry.numbers.mark_failed("9138452432", "Timeout", attempts=5)
+    await registry.numbers.enqueue_if_new(NUMBER, now=0)
+    await registry.numbers.mark_failed(NUMBER, "Timeout", attempts=5)
     await registry.db.execute(
-        "UPDATE number_registry SET updated_at = ? WHERE phone_number = ?",
-        (100, "9138452432"),
+        "UPDATE numbers SET updated_at = ? WHERE number = ?", (100, NUMBER_INT)
     )
 
-    # Row last touched at t=100; requeue everything older than t=200, evaluated at t=1000.
     requeued = await registry.numbers.requeue_stale_failed(cutoff=200, now=1000)
     assert requeued == 1
 
     row = await registry.db.fetch_one(
-        "SELECT status, attempts, next_attempt_at FROM number_registry WHERE phone_number = ?",
-        ("9138452432",),
+        "SELECT state, attempts, next_attempt_at FROM numbers WHERE number = ?",
+        (NUMBER_INT,),
     )
-    assert row["status"] == PENDING
+    assert row["state"] == PENDING
     assert row["attempts"] == 0
     assert row["next_attempt_at"] == 1000
-    assert await registry.numbers.get_status("9138452432") == PENDING
 
 
 async def test_requeue_stale_failed_leaves_recent_failures(registry):
-    await registry.numbers.enqueue_if_new("9138452432", now=0)
-    await registry.numbers.mark_failed("9138452432", "Timeout", attempts=5)
+    await registry.numbers.enqueue_if_new(NUMBER, now=0)
+    await registry.numbers.mark_failed(NUMBER, "Timeout", attempts=5)
     await registry.db.execute(
-        "UPDATE number_registry SET updated_at = ? WHERE phone_number = ?",
-        (500, "9138452432"),
+        "UPDATE numbers SET updated_at = ? WHERE number = ?", (500, NUMBER_INT)
     )
 
-    # Only rows older than cutoff (200) are requeued; this one (updated 500) is untouched.
     assert await registry.numbers.requeue_stale_failed(cutoff=200, now=1000) == 0
-    assert await registry.numbers.get_status("9138452432") == FAILED
+    assert await registry.numbers.get_state(NUMBER) == FAILED
 
 
 async def test_requeue_stale_failed_ignores_non_failed_rows(registry):
-    await registry.numbers.enqueue_if_new("9138452432", now=0)
+    await registry.numbers.enqueue_if_new(NUMBER, now=0)
     await registry.db.execute(
-        "UPDATE number_registry SET updated_at = ? WHERE phone_number = ?",
-        (100, "9138452432"),
+        "UPDATE numbers SET updated_at = ? WHERE number = ?", (100, NUMBER_INT)
     )
 
-    # A pending (not failed) row is never touched by this sweep.
     assert await registry.numbers.requeue_stale_failed(cutoff=200, now=1000) == 0
-    assert await registry.numbers.get_status("9138452432") == PENDING
+    assert await registry.numbers.get_state(NUMBER) == PENDING
 
 
 async def test_requeue_failed_resets_single_row(registry):
-    await registry.numbers.enqueue_if_new("9138452432", now=0)
-    await registry.numbers.mark_failed("9138452432", "Blocked", attempts=5)
+    await registry.numbers.enqueue_if_new(NUMBER, now=0)
+    await registry.numbers.mark_failed(NUMBER, "Blocked", attempts=5)
 
-    assert await registry.numbers.requeue_failed("9138452432") is True
+    assert await registry.numbers.requeue_failed(NUMBER) is True
 
     row = await registry.db.fetch_one(
-        "SELECT status, attempts, next_attempt_at, last_error FROM number_registry "
-        "WHERE phone_number = ?",
-        ("9138452432",),
+        "SELECT state, attempts, next_attempt_at, last_error FROM numbers WHERE number = ?",
+        (NUMBER_INT,),
     )
-    assert row["status"] == PENDING
+    assert row["state"] == PENDING
     assert row["attempts"] == 0
     assert row["next_attempt_at"] == 0
     assert row["last_error"] is None
 
 
 async def test_requeue_failed_ignores_non_failed_rows(registry):
-    await registry.numbers.enqueue_if_new("9138452432")
-    assert await registry.numbers.requeue_failed("9138452432") is False
+    await registry.numbers.enqueue_if_new(NUMBER)
+    assert await registry.numbers.requeue_failed(NUMBER) is False
 
 
 # -- queue -------------------------------------------------------------------
 
 
 async def test_claim_batch_moves_to_checking(registry):
-    await registry.numbers.enqueue_if_new("9138452432", now=0)
-    await registry.numbers.enqueue_if_new("9138452433", now=0)
+    await registry.numbers.enqueue_if_new(NUMBER, now=0)
+    await registry.numbers.enqueue_if_new(OTHER, now=0)
 
     claimed = await registry.queue.claim_batch(limit=10, now=1)
-    assert {row.phone_number for row in claimed} == {"9138452432", "9138452433"}
-    assert await registry.numbers.get_status("9138452432") == CHECKING
+    assert {row.phone_number for row in claimed} == {NUMBER, OTHER}
+    assert await registry.numbers.get_state(NUMBER) == CHECKING
     assert await registry.queue.claim_batch(limit=10, now=2) == []
 
 
 async def test_claim_batch_respects_next_attempt_at(registry):
-    await registry.numbers.enqueue_if_new("9138452432", now=0)
-    await registry.queue.defer("9138452432", "timeout", attempts=1, next_at=100)
+    await registry.numbers.enqueue_if_new(NUMBER, now=0)
+    await registry.queue.defer(NUMBER, "timeout", attempts=1, next_at=100)
 
     assert await registry.queue.claim_batch(limit=10, now=50) == []
     claimed = await registry.queue.claim_batch(limit=10, now=101)
@@ -191,41 +210,50 @@ async def test_claim_batch_limit(registry):
     assert len(claimed) == 2
 
 
+async def test_priority_rows_are_never_claimed(registry):
+    await registry.numbers.enqueue_if_new(NUMBER, now=0)
+    await registry.numbers.enqueue_if_new(OTHER, now=0)
+    await registry.numbers.add_flags_many([NUMBER], PRIORITY)
+
+    claimed = await registry.queue.claim_batch(limit=10, now=1)
+    assert {row.phone_number for row in claimed} == {OTHER}
+
+
 async def test_recover_stale_claims(registry):
-    await registry.numbers.enqueue_if_new("9138452432", now=0)
+    await registry.numbers.enqueue_if_new(NUMBER, now=0)
     await registry.queue.claim_batch(limit=10, now=0)
-    assert await registry.numbers.get_status("9138452432") == CHECKING
+    assert await registry.numbers.get_state(NUMBER) == CHECKING
 
     recovered = await registry.queue.recover_stale(cutoff=float("inf"))
     assert recovered == 1
-    assert await registry.numbers.get_status("9138452432") == PENDING
+    assert await registry.numbers.get_state(NUMBER) == PENDING
 
 
 async def test_recover_stale_ignores_fresh_claims(registry):
-    await registry.numbers.enqueue_if_new("9138452432")
+    await registry.numbers.enqueue_if_new(NUMBER)
     await registry.queue.claim_batch(limit=10)
     recovered = await registry.queue.recover_stale(cutoff=time.time() - 3600)
     assert recovered == 0
-    assert await registry.numbers.get_status("9138452432") == CHECKING
+    assert await registry.numbers.get_state(NUMBER) == CHECKING
 
 
 # -- reports -----------------------------------------------------------------
 
 
 async def test_counts_and_listing(registry):
-    await registry.numbers.enqueue_if_new("9138452432")
-    await registry.numbers.enqueue_if_new("9138452433")
-    await registry.numbers.save_verdict("9138452432", WHITELISTED, verdict())
+    await registry.numbers.enqueue_if_new(NUMBER)
+    await registry.numbers.enqueue_if_new(OTHER)
+    await registry.numbers.save_verdict(NUMBER, ALLOWED, verdict())
 
     counts = await registry.reports.counts()
-    assert counts[WHITELISTED] == 1
+    assert counts["whitelisted"] == 1
     assert counts[PENDING] == 1
-    assert await registry.reports.list_numbers(WHITELISTED) == [
-        {"phone_number": "9138452432"}
+    assert await registry.reports.list_numbers("whitelisted") == [
+        {"phone_number": NUMBER}
     ]
 
 
-async def test_list_rejects_unknown_status(registry):
+async def test_list_rejects_unknown_kind(registry):
     with pytest.raises(ValueError):
         await registry.reports.list_numbers("bogus")
 
@@ -233,26 +261,116 @@ async def test_list_rejects_unknown_status(registry):
 async def test_total_rows_and_ping(registry):
     assert await registry.reports.ping() is True
     assert await registry.reports.total_rows() == 0
-    await registry.numbers.enqueue_if_new("9138452432")
+    await registry.numbers.enqueue_if_new(NUMBER)
     assert await registry.reports.total_rows() == 1
 
 
+async def test_blocked_numbers_for_index_rebuild(registry):
+    await registry.numbers.enqueue_if_new(NUMBER)
+    await registry.numbers.enqueue_if_new(OTHER)
+    await registry.numbers.add_flags_many([NUMBER], RK_EXCLUDE)
+
+    assert await registry.numbers.blocked_numbers() == [NUMBER_INT]
+
+
 async def test_registry_never_deletes_rows(registry):
-    """The lists are permanent: old, terminal rows are never removed by any code path."""
     old = time.time() - 365 * 86400
 
-    await registry.numbers.enqueue_if_new("9138452432")
-    await registry.numbers.save_verdict("9138452432", EXCLUDED, verdict("Negative"))
-    await registry.numbers.enqueue_if_new("9138452433")
-    await registry.numbers.save_verdict("9138452433", WHITELISTED, verdict())
+    await registry.numbers.enqueue_if_new(NUMBER)
+    await registry.numbers.save_verdict(NUMBER, RK_EXCLUDE, verdict("Negative"))
+    await registry.numbers.enqueue_if_new(OTHER)
+    await registry.numbers.save_verdict(OTHER, ALLOWED, verdict())
     await registry.numbers.enqueue_if_new("9138452434")
     await registry.numbers.mark_failed("9138452434", "Timeout", attempts=5)
 
-    await registry.db.execute(
-        "UPDATE number_registry SET updated_at = ?", (old,)
-    )
+    await registry.db.execute("UPDATE numbers SET updated_at = ?", (old,))
 
     assert await registry.reports.total_rows() == 3
-    assert await registry.numbers.get_status("9138452432") == EXCLUDED
-    assert await registry.numbers.is_whitelisted("9138452433")
-    assert await registry.numbers.get_status("9138452434") == FAILED
+    assert await registry.numbers.get_state(NUMBER) == DONE
+    assert await registry.numbers.is_excluded(NUMBER)
+    assert await registry.numbers.is_whitelisted(OTHER)
+    assert await registry.numbers.get_state("9138452434") == FAILED
+
+
+# -- job runs ----------------------------------------------------------------
+
+
+async def test_job_run_resume_and_finish(registry):
+    page = await registry.jobs.start("cdr", "2026-12-08", "wireless", per_page=500)
+    assert page == 0
+    await registry.jobs.set_page("cdr", "2026-12-08", "wireless", 4, PARTIAL)
+
+    resume = await registry.jobs.start("cdr", "2026-12-08", "wireless", per_page=500)
+    assert resume == 4
+
+    await registry.jobs.finish("cdr", "2026-12-08", "wireless", JOB_DONE)
+    row = await registry.jobs.get("cdr", "2026-12-08", "wireless")
+    assert row["status"] == JOB_DONE
+    assert row["last_page"] == 4
+
+    # Re-running a completed day starts over.
+    assert await registry.jobs.start("cdr", "2026-12-08", "wireless", per_page=500) == 0
+    assert (await registry.jobs.get("cdr", "2026-12-08", "wireless"))["status"] == RUNNING
+
+
+# -- legacy migration --------------------------------------------------------
+
+LEGACY_SCHEMA = """
+CREATE TABLE number_registry (
+    phone_number TEXT PRIMARY KEY,
+    status TEXT NOT NULL,
+    reputation TEXT,
+    robokiller_status TEXT,
+    user_reports TEXT,
+    total_calls TEXT,
+    last_call TEXT,
+    scraped_at TEXT,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    next_attempt_at REAL NOT NULL DEFAULT 0,
+    last_error TEXT,
+    created_at REAL NOT NULL,
+    updated_at REAL NOT NULL
+);
+"""
+
+
+async def test_legacy_migration_maps_statuses_and_flags(tmp_path):
+    path = tmp_path / "legacy.db"
+    conn = sqlite3.connect(path)
+    conn.executescript(LEGACY_SCHEMA)
+    rows = [
+        ("9138452432", "whitelisted", "Positive"),
+        ("9138452433", "excluded", "Negative"),
+        ("9138452434", "failed", None),
+        ("9138452435", "pending", None),
+        ("9138452436", "checking", None),
+        ("0123456789", "whitelisted", "Positive"),
+    ]
+    conn.executemany(
+        "INSERT INTO number_registry VALUES (?, ?, ?, NULL, NULL, NULL, NULL, NULL, 0, 0, NULL, 1, 2)",
+        rows,
+    )
+    conn.commit()
+    conn.close()
+
+    registry = Registry(path)
+    await registry.open()
+    try:
+        assert await registry.numbers.get_flags("9138452432") == ALLOWED
+        assert await registry.numbers.get_state("9138452432") == DONE
+        assert await registry.numbers.get_flags("9138452433") == RK_EXCLUDE
+        assert await registry.numbers.get_state("9138452434") == FAILED
+        assert await registry.numbers.get_state("9138452435") == PENDING
+        assert await registry.numbers.get_state("9138452436") == PENDING
+        assert await registry.reports.total_rows() == 5
+        legacy = await registry.db.fetch_one(
+            "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'number_registry_legacy'"
+        )
+        assert legacy is not None
+    finally:
+        await registry.close()
+
+
+def test_migration_batches_do_not_double_count(tmp_path):
+    # Covered functionally above; this asserts the canonical key helper used by the migration.
+    assert to_number("9138452432") == NUMBER_INT

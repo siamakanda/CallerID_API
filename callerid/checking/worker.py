@@ -19,11 +19,13 @@ from callerid.checking.classification import classify
 from callerid.checking.maintenance import Maintenance
 from callerid.checking.retry import RetryPolicy
 from callerid.concurrency import wait_or_stop
+from callerid.db.block_index import BlockIndex
 from callerid.db.registry import Registry
+from callerid.flags import ALLOWED, PRIORITY_MASK, RK_EXCLUDE
 from callerid.loadmonitor import LoadMonitor
 from callerid.models import PendingNumber, ScrapeResult
+from callerid.phone import to_number
 from callerid.settings import Settings
-from callerid.statuses import EXCLUDED, WHITELISTED
 
 logger = logging.getLogger(__name__)
 
@@ -35,9 +37,15 @@ class BatchChecker(Protocol):
 class BatchProcessor:
     """Files the results of one scrape batch."""
 
-    def __init__(self, registry: Registry, retry: RetryPolicy) -> None:
+    def __init__(
+        self,
+        registry: Registry,
+        retry: RetryPolicy,
+        block_index: BlockIndex | None = None,
+    ) -> None:
         self.registry = registry
         self.retry = retry
+        self.block_index = block_index
 
     async def process(self, rows: list[PendingNumber], results: dict[str, ScrapeResult]) -> None:
         for row in rows:
@@ -57,10 +65,14 @@ class BatchProcessor:
         decision = classify(result.reputation)
         if (result.robokiller_status or "").strip() == "Blocked":
             decision = "exclude"
+
+        number = to_number(row.phone_number)
         if decision == "whitelist":
-            await self.registry.numbers.save_verdict(row.phone_number, WHITELISTED, result)
+            await self.registry.numbers.save_verdict(number, ALLOWED, result)
         elif decision == "exclude":
-            await self.registry.numbers.save_verdict(row.phone_number, EXCLUDED, result)
+            await self.registry.numbers.save_verdict(number, RK_EXCLUDE, result)
+            if self.block_index is not None:
+                self.block_index.add(number)
         else:
             await self.defer(row, result.reputation or "unknown")
 
@@ -91,6 +103,7 @@ class CheckWorker:
         load: LoadMonitor,
         settings: Settings,
         maintenance: Maintenance | None = None,
+        block_index: BlockIndex | None = None,
     ) -> None:
         self.registry = registry
         self.checker = checker
@@ -104,6 +117,7 @@ class CheckWorker:
                 base_seconds=settings.backoff_base_seconds,
                 cap_seconds=settings.backoff_cap_seconds,
             ),
+            block_index,
         )
         self._stop = asyncio.Event()
 
@@ -138,13 +152,25 @@ class CheckWorker:
                 await self._sleep(self.settings.idle_seconds + 1)
 
     async def _check_and_file(self, rows: list[PendingNumber]) -> None:
-        numbers = [row.phone_number for row in rows]
+        # A row that gained the Priority bit after being claimed must not be scraped.
+        flags = await self.registry.numbers.flags_for([row.phone_number for row in rows])
+        active: list[PendingNumber] = []
+        for row in rows:
+            if flags.get(to_number(row.phone_number), 0) & PRIORITY_MASK:
+                await self.registry.numbers.mark_done(row.phone_number)
+            else:
+                active.append(row)
+
+        if not active:
+            return
+
+        numbers = [row.phone_number for row in active]
         try:
             results = await self.checker.check(numbers)
         except Exception as exc:  # noqa: BLE001 - contain one batch failure, defer the rows
             logger.warning("Scrape batch failed for %d numbers: %s", len(numbers), exc)
-            for row in rows:
+            for row in active:
                 await self.processor.defer(row, f"scrape failed: {exc}")
             return
 
-        await self.processor.process(rows, results)
+        await self.processor.process(active, results)

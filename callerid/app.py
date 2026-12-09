@@ -16,15 +16,19 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI
 from fastapi.responses import PlainTextResponse
 
+from callerid.adapters.switchportal import SwitchPortalClient
 from callerid.checking.maintenance import Maintenance
 from callerid.checking.scraper import ScraperAdapter
 from callerid.checking.worker import CheckWorker
+from callerid.db.block_index import BlockIndex
+from callerid.db.buffer import NumberBuffer
 from callerid.db.registry import Registry
 from callerid.generation.provider_table import ProviderTable
 from callerid.generation.service import GenerationService
 from callerid.http import routes_generate, routes_inspect
 from callerid.http.middleware import RateLimitMiddleware
 from callerid.http.ratelimit import TokenBucketRateLimiter
+from callerid.jobs.cdr_sync import CdrSyncJob
 from callerid.loadmonitor import LoadMonitor
 from callerid.logging_config import configure_logging
 from callerid.settings import Settings, load_settings
@@ -40,7 +44,13 @@ class AppState:
         self.settings = settings
         self.registry = Registry(settings.db_path)
         self.table = ProviderTable(settings.csv_path)
+        self.block_index = BlockIndex()
         self.generator = GenerationService(self.table)
+        self.buffer = NumberBuffer(
+            self._flush_numbers,
+            maxsize=settings.buffer_max,
+            batch_size=settings.buffer_batch,
+        )
         self.load = LoadMonitor(
             settings.cpu_high, settings.cpu_low, settings.cpu_sample_seconds
         )
@@ -49,7 +59,24 @@ class AppState:
         )
         self.scraper = ScraperAdapter(settings)
         self.worker: CheckWorker | None = None
+        self.cdr_client: SwitchPortalClient | None = None
+        self.cdr_job: CdrSyncJob | None = None
         self._tasks: list[asyncio.Task] = []
+
+        if settings.cdr_sync_configured:
+            self.cdr_client = SwitchPortalClient(
+                settings.switchportal_url,
+                settings.cdr_paths,
+                username=settings.switchportal_username,
+                password=settings.switchportal_password,
+                token=settings.switchportal_token,
+            )
+            self.cdr_job = CdrSyncJob(
+                self.registry, self.cdr_client, settings, self.load, self.block_index
+            )
+
+    async def _flush_numbers(self, numbers: list[int]) -> None:
+        await self.registry.numbers.enqueue_many(numbers)
 
     async def startup(self) -> None:
         settings = self.settings
@@ -61,6 +88,11 @@ class AppState:
         if recovered:
             logger.warning("Recovered %d stale 'checking' rows at startup", recovered)
 
+        blocked = await self.registry.numbers.blocked_numbers()
+        self.block_index.rebuild(blocked)
+        logger.info("Loaded %d blocked numbers into the in-memory index", len(self.block_index))
+
+        self.buffer.start()
         await self.scraper.start()
         self.worker = CheckWorker(
             self.registry,
@@ -68,11 +100,16 @@ class AppState:
             self.load,
             settings,
             Maintenance(self.registry, settings),
+            self.block_index,
         )
         self._tasks = [
             asyncio.create_task(self.load.run(), name="load-monitor"),
             asyncio.create_task(self.worker.run(), name="check-worker"),
         ]
+        if self.cdr_job is not None:
+            self._tasks.append(
+                asyncio.create_task(self.cdr_job.run_daily(), name="cdr-sync")
+            )
 
         if not settings.api_key_required:
             logger.warning(
@@ -90,8 +127,12 @@ class AppState:
             with contextlib.suppress(asyncio.CancelledError, Exception):
                 await task
         self._tasks = []
+        await self.buffer.stop()
         with contextlib.suppress(Exception):
             await self.scraper.close()
+        if self.cdr_client is not None:
+            with contextlib.suppress(Exception):
+                self.cdr_client.close()
         await self.registry.close()
 
 

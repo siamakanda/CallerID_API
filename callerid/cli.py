@@ -21,20 +21,24 @@ import sys
 from datetime import UTC, datetime
 from pathlib import Path
 
-LIST_STATUS = {
-    "whitelist": "whitelisted",
-    "excludelist": "excluded",
-    "pending": "pending",
-    "failed": "failed",
-    "checking": "checking",
+# Display name -> SQL predicate over the new schema.
+LIST_KIND = {
+    "whitelist": "(flags & 1) != 0 AND (flags & 60) = 0",
+    "excludelist": "(flags & 60) != 0",
+    "pending": "state = 'pending'",
+    "checking": "state = 'checking'",
+    "failed": "state = 'failed'",
+    "priority": "(flags & 2) != 0",
 }
 
-STATUS_ORDER = ["pending", "checking", "whitelisted", "excluded", "failed"]
+STATE_ORDER = ["pending", "checking", "done", "failed"]
+FLAG_ORDER = ["whitelisted", "excluded", "priority"]
 
-# Columns fetched from the table (the widest set); display picks a subset.
+_PHONE = "printf('%010d', number) AS phone_number"
 _FETCH_COLUMNS = (
     "phone_number",
-    "status",
+    "state",
+    "flags",
     "reputation",
     "robokiller_status",
     "user_reports",
@@ -97,31 +101,43 @@ def _format_table(headers: tuple[str, ...], rows) -> str:
 
 
 def _summary(conn: sqlite3.Connection) -> int:
-    counts = {status: 0 for status in STATUS_ORDER}
-    for row in conn.execute("SELECT status, COUNT(*) FROM number_registry GROUP BY status"):
-        counts[row[0]] = row[1]
-    rows = [{"status": status, "count": count} for status, count in counts.items()]
+    state_counts = {state: 0 for state in STATE_ORDER}
+    for row in conn.execute("SELECT state, COUNT(*) FROM numbers GROUP BY state"):
+        state_counts[row[0]] = row[1]
+
+    whitelisted, excluded, priority = conn.execute(
+        "SELECT "
+        "COALESCE(SUM(CASE WHEN (flags & 1) != 0 AND (flags & 60) = 0 THEN 1 ELSE 0 END), 0), "
+        "COALESCE(SUM(CASE WHEN (flags & 60) != 0 THEN 1 ELSE 0 END), 0), "
+        "COALESCE(SUM(CASE WHEN (flags & 2) != 0 THEN 1 ELSE 0 END), 0) "
+        "FROM numbers"
+    ).fetchone()
+
+    rows = [{"status": state, "count": count} for state, count in state_counts.items()]
+    rows += [
+        {"status": "whitelisted", "count": whitelisted},
+        {"status": "excluded", "count": excluded},
+        {"status": "priority", "count": priority},
+    ]
     print(_format_table(("status", "count"), rows))
     print("-" * 18)
-    print(f"total: {sum(counts.values())}")
+    print(f"total: {sum(state_counts.values())}")
     return 0
 
 
-def _list(conn: sqlite3.Connection, status: str, args: argparse.Namespace) -> int:
-    where = "status = ?"
-    params: list[object] = [status]
+def _list(conn: sqlite3.Connection, kind: str, args: argparse.Namespace) -> int:
+    where = LIST_KIND[kind]
+    params: list[object] = []
     if args.search:
-        where += " AND phone_number LIKE ?"
+        where += " AND printf('%010d', number) LIKE ?"
         params.append(f"%{args.search}%")
 
-    total = conn.execute(
-        f"SELECT COUNT(*) FROM number_registry WHERE {where}", params
-    ).fetchone()[0]
+    total = conn.execute(f"SELECT COUNT(*) FROM numbers WHERE {where}", params).fetchone()[0]
 
     columns = _DETAIL_COLUMNS if args.details else _DEFAULT_COLUMNS
     query = (
-        f"SELECT {', '.join(columns)} FROM number_registry WHERE {where} "
-        "ORDER BY updated_at DESC LIMIT ? OFFSET ?"
+        f"SELECT {_PHONE}, {', '.join(c for c in columns if c != 'phone_number')} "
+        f"FROM numbers WHERE {where} ORDER BY updated_at DESC LIMIT ? OFFSET ?"
     )
     rows = conn.execute(query, [*params, args.limit, args.offset]).fetchall()
 
@@ -132,7 +148,7 @@ def _list(conn: sqlite3.Connection, status: str, args: argparse.Namespace) -> in
             writer.writerow([_cell(c, row[c]) for c in columns])
         return 0
 
-    print(f"{status}: showing {len(rows)} of {total} (offset {args.offset})")
+    print(f"{kind}: showing {len(rows)} of {total} (offset {args.offset})")
     if rows:
         print(_format_table(columns, rows))
     return 0
@@ -143,7 +159,7 @@ def build_parser() -> argparse.ArgumentParser:
         prog="callerid-lists", description="Inspect the CallerID_API registry lists."
     )
     parser.add_argument(
-        "list", nargs="?", default="summary", choices=["summary", *LIST_STATUS]
+        "list", nargs="?", default="summary", choices=["summary", *LIST_KIND]
     )
     parser.add_argument("--db", help="path to callerid.db (default: auto-detect)")
     parser.add_argument("--limit", type=int, default=50)
@@ -163,7 +179,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if args.list == "summary":
             return _summary(conn)
-        return _list(conn, LIST_STATUS[args.list], args)
+        return _list(conn, args.list, args)
     finally:
         conn.close()
 

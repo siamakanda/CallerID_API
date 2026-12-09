@@ -4,14 +4,14 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import sqlite3
 
 import pytest
 from httpx import ASGITransport, AsyncClient
 
 from callerid.app import AppState, create_app
+from callerid.flags import ALLOWED
 from callerid.models import ScrapeResult
-from callerid.statuses import EXCLUDED, PENDING, WHITELISTED
+from callerid.statuses import PENDING
 
 
 @pytest.fixture(autouse=True)
@@ -35,17 +35,17 @@ def stub_scraper(monkeypatch):
 @pytest.fixture
 async def app(settings):
     instance = create_app(settings)
-    # ASGITransport does not run lifespan events, so drive them directly.
     await instance.state.callerid.startup()
     state: AppState = instance.state.callerid
     # These tests drive processing explicitly via drain(); cancel the live background tasks
-    # so the worker cannot claim rows mid-assertion.
+    # and the buffer flusher so nothing races the assertions.
     for task in state._tasks:
         task.cancel()
     for task in state._tasks:
         with contextlib.suppress(asyncio.CancelledError, Exception):
             await task
     state._tasks = []
+    await state.buffer.stop()
     try:
         yield instance
     finally:
@@ -58,8 +58,13 @@ async def client(app):
         yield c
 
 
+async def flush(app):
+    await app.state.callerid.buffer.flush_now()
+
+
 async def drain(app):
     state: AppState = app.state.callerid
+    await state.buffer.flush_now()
     for _ in range(50):
         rows = await state.registry.queue.claim_batch(50)
         if not rows:
@@ -100,13 +105,12 @@ async def test_docs_are_disabled(client):
         assert (await client.get(path)).status_code == 404, path
 
 
-async def test_database_error_returns_503(app, client, monkeypatch):
-    async def boom(_number):
-        raise sqlite3.OperationalError("disk I/O error")
-
-    monkeypatch.setattr(app.state.callerid.registry.numbers, "get_status", boom)
+async def test_generate_does_not_touch_the_database(app, client):
+    # The hot path must work even when the DB is unavailable.
+    await app.state.callerid.registry.close()
     response = await client.get("/generate", params={"cid": "9138452432"})
-    assert response.status_code == 503
+    assert response.status_code == 200
+    assert len(response.text) == 11
 
 
 # -- ANI (generated caller ID) is checked; DNIS is never queued ---------------
@@ -115,10 +119,11 @@ async def test_database_error_returns_503(app, client, monkeypatch):
 async def test_generate_enqueues_only_generated_ani(app, client):
     response = await client.get("/generate", params={"cid": "19138452432"})
     generated = response.text[1:]
+    await flush(app)
 
     registry = app.state.callerid.registry
-    assert await registry.numbers.get_status(generated) == PENDING
-    assert await registry.numbers.get_status("9138452432") is None  # DNIS not queued
+    assert await registry.numbers.get_state(generated) == PENDING
+    assert await registry.numbers.get_state("9138452432") is None  # DNIS not queued
     assert (await registry.reports.counts())[PENDING] == 1
 
 
@@ -126,12 +131,15 @@ async def test_dnis_verdict_is_never_touched(app, client):
     registry = app.state.callerid.registry
     await registry.numbers.enqueue_if_new("9138452432")
     await registry.numbers.save_verdict(
-        "9138452432", WHITELISTED, ScrapeResult(phone_number="9138452432", reputation="Positive")
+        "9138452432",
+        ALLOWED,
+        ScrapeResult(phone_number="9138452432", reputation="Positive"),
     )
 
     response = await client.get("/generate", params={"cid": "9138452432"})
     assert response.status_code == 200
-    assert await registry.numbers.get_status("9138452432") == WHITELISTED
+    await flush(app)
+    assert await registry.numbers.is_whitelisted("9138452432")
 
 
 # -- worker -----------------------------------------------------------------
@@ -142,7 +150,7 @@ async def test_worker_promotes_pending_to_whitelisted(app, client):
     await drain(app)
 
     counts = await app.state.callerid.registry.reports.counts()
-    assert counts[WHITELISTED] == 1
+    assert counts["whitelisted"] == 1
     assert counts[PENDING] == 0
 
 
@@ -157,8 +165,8 @@ async def test_negative_generated_ani_is_excluded(app, client, monkeypatch):
     await drain(app)
 
     registry = app.state.callerid.registry
-    assert await registry.numbers.get_status(generated) == EXCLUDED
-    assert await registry.numbers.get_status("9138452432") is None
+    assert await registry.numbers.is_excluded(generated)
+    assert await registry.numbers.get_state("9138452432") is None
 
 
 # -- inspection endpoints ----------------------------------------------------
@@ -169,7 +177,7 @@ async def test_stats_and_listings(app, client):
     await drain(app)
 
     stats = (await client.get("/stats")).json()
-    assert stats["counts"][WHITELISTED] == 1
+    assert stats["counts"]["whitelisted"] == 1
     assert stats["total_rows"] == 1
     assert "load" in stats
 

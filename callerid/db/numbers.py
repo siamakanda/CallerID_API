@@ -3,56 +3,106 @@
 from __future__ import annotations
 
 import time
+from collections.abc import Iterable
 
 from callerid.db.database import Database
+from callerid.flags import BLOCK_MASK, is_allowed, is_blocked
 from callerid.models import ScrapeResult
-from callerid.statuses import EXCLUDED, FAILED, PENDING, WHITELISTED
+from callerid.phone import to_number
+from callerid.statuses import DONE, FAILED, PENDING
+
+
+def _key(number: str | int) -> int:
+    return number if isinstance(number, int) else to_number(number)
 
 
 class NumberRepository:
-    """Lookups, enqueueing, and terminal filing."""
+    """Lookups, enqueueing, verdict filing, and flag maintenance."""
 
     def __init__(self, db: Database) -> None:
         self.db = db
 
-    async def get_status(self, number: str) -> str | None:
+    # -- reads ---------------------------------------------------------------
+
+    async def get_state(self, number: str | int) -> str | None:
         row = await self.db.fetch_one(
-            "SELECT status FROM number_registry WHERE phone_number = ?", (number,)
+            "SELECT state FROM numbers WHERE number = ?", (_key(number),)
         )
         return row[0] if row else None
 
-    async def is_excluded(self, number: str) -> bool:
-        return await self.get_status(number) == EXCLUDED
+    async def get_flags(self, number: str | int) -> int | None:
+        row = await self.db.fetch_one(
+            "SELECT flags FROM numbers WHERE number = ?", (_key(number),)
+        )
+        return row[0] if row else None
 
-    async def is_whitelisted(self, number: str) -> bool:
-        return await self.get_status(number) == WHITELISTED
+    async def flags_for(self, numbers: Iterable[str | int]) -> dict[int, int]:
+        keys = [_key(n) for n in numbers]
+        if not keys:
+            return {}
+        placeholders = ",".join("?" for _ in keys)
+        rows = await self.db.fetch_all(
+            f"SELECT number, flags FROM numbers WHERE number IN ({placeholders})", tuple(keys)
+        )
+        return {row["number"]: row["flags"] for row in rows}
 
-    async def enqueue_if_new(self, number: str, now: float | None = None) -> bool:
+    async def is_excluded(self, number: str | int) -> bool:
+        flags = await self.get_flags(number)
+        return flags is not None and is_blocked(flags)
+
+    async def is_whitelisted(self, number: str | int) -> bool:
+        flags = await self.get_flags(number)
+        return flags is not None and is_allowed(flags)
+
+    async def blocked_numbers(self) -> list[int]:
+        rows = await self.db.fetch_all(
+            "SELECT number FROM numbers WHERE (flags & ?) != 0", (BLOCK_MASK,)
+        )
+        return [row[0] for row in rows]
+
+    # -- writes --------------------------------------------------------------
+
+    async def enqueue_if_new(self, number: str | int, now: float | None = None) -> bool:
         """Queue a number unless it is already known in any state."""
         timestamp = time.time() if now is None else now
         rowcount = await self.db.execute(
             """
-            INSERT OR IGNORE INTO number_registry
-                (phone_number, status, attempts, next_attempt_at, created_at, updated_at)
-            VALUES (?, ?, 0, 0, ?, ?)
+            INSERT OR IGNORE INTO numbers
+                (number, flags, state, attempts, next_attempt_at, created_at, updated_at)
+            VALUES (?, 0, ?, 0, 0, ?, ?)
             """,
-            (number, PENDING, timestamp, timestamp),
+            (_key(number), PENDING, timestamp, timestamp),
         )
         return rowcount > 0
 
-    async def save_verdict(self, number: str, status: str, result: ScrapeResult) -> None:
-        """File a number under a terminal status, recording the reputation detail."""
+    async def enqueue_many(self, numbers: Iterable[str | int], now: float | None = None) -> int:
+        timestamp = time.time() if now is None else now
+        rows = [(_key(n), PENDING, timestamp, timestamp) for n in numbers]
+        if not rows:
+            return 0
+        return await self.db.execute_many(
+            """
+            INSERT OR IGNORE INTO numbers
+                (number, flags, state, attempts, next_attempt_at, created_at, updated_at)
+            VALUES (?, 0, ?, 0, 0, ?, ?)
+            """,
+            rows,
+        )
+
+    async def save_verdict(self, number: str | int, flag: int, result: ScrapeResult) -> None:
+        """File a verdict by OR-ing ``flag`` and recording the reputation detail."""
         reputation, rk_status, reports, calls, last_call, scraped_at = result.columns()
         await self.db.execute(
             """
-            UPDATE number_registry
-            SET status = ?, reputation = ?, robokiller_status = ?, user_reports = ?,
-                total_calls = ?, last_call = ?, scraped_at = ?, last_error = NULL,
-                updated_at = ?
-            WHERE phone_number = ?
+            UPDATE numbers
+            SET flags = flags | ?, state = ?, reputation = ?, robokiller_status = ?,
+                user_reports = ?, total_calls = ?, last_call = ?, scraped_at = ?,
+                last_error = NULL, updated_at = ?
+            WHERE number = ?
             """,
             (
-                status,
+                flag,
+                DONE,
                 reputation,
                 rk_status,
                 reports,
@@ -60,49 +110,89 @@ class NumberRepository:
                 last_call,
                 scraped_at,
                 time.time(),
-                number,
+                _key(number),
             ),
         )
 
-    async def mark_failed(self, number: str, error: str, attempts: int) -> None:
+    async def add_flags_many(self, numbers: Iterable[str | int], flag: int) -> int:
+        keys = [_key(n) for n in numbers]
+        if not keys:
+            return 0
+        placeholders = ",".join("?" for _ in keys)
+        return await self.db.execute(
+            f"UPDATE numbers SET flags = flags | ?, updated_at = ? WHERE number IN ({placeholders})",
+            (flag, time.time(), *keys),
+        )
+
+    async def upsert_flags_many(
+        self, numbers: Iterable[str | int], flag: int, now: float | None = None
+    ) -> int:
+        """Insert numbers if absent and OR ``flag`` in. Used by the CDR sync.
+
+        Every CDR row is resolved on import (``state='done'``): block bits need no checking,
+        and Priority numbers are explicitly skip-checks. Existing flags are never cleared.
+        """
+        timestamp = time.time() if now is None else now
+        rows = [(_key(n), flag, DONE, timestamp, timestamp) for n in numbers]
+        if not rows:
+            return 0
+        return await self.db.execute_many(
+            """
+            INSERT INTO numbers
+                (number, flags, state, attempts, next_attempt_at, created_at, updated_at)
+            VALUES (?, ?, ?, 0, 0, ?, ?)
+            ON CONFLICT(number) DO UPDATE SET
+                flags = numbers.flags | excluded.flags,
+                state = excluded.state,
+                next_attempt_at = 0,
+                updated_at = excluded.updated_at
+            """,
+            rows,
+        )
+
+    async def mark_done(self, number: str | int) -> bool:
+        """Resolve a row without a scrape (used for Priority numbers)."""
+        rowcount = await self.db.execute(
+            "UPDATE numbers SET state = ?, next_attempt_at = 0, updated_at = ? WHERE number = ?",
+            (DONE, time.time(), _key(number)),
+        )
+        return rowcount > 0
+
+    async def mark_failed(self, number: str | int, error: str, attempts: int) -> None:
         """Terminal state for numbers that exhausted their retry budget.
 
-        Kept out of the whitelist and excludelist: we never got a real verdict, so we must not
-        claim the number is safe *or* bad. It simply stops consuming worker capacity.
+        Kept unblocked and unallowed: we never got a real verdict, so we must not claim the
+        number is safe *or* bad. It simply stops consuming worker capacity.
         """
         await self.db.execute(
             """
-            UPDATE number_registry
-            SET status = ?, attempts = ?, last_error = ?, updated_at = ?
-            WHERE phone_number = ?
+            UPDATE numbers
+            SET state = ?, attempts = ?, last_error = ?, updated_at = ?
+            WHERE number = ?
             """,
-            (FAILED, attempts, error, time.time(), number),
+            (FAILED, attempts, error, time.time(), _key(number)),
         )
 
     async def requeue_stale_failed(self, cutoff: float, now: float | None = None) -> int:
-        """Return ``failed`` rows last updated before ``cutoff`` to ``pending`` (fresh budget).
-
-        ``failed`` is neither safe nor bad, so it is re-checked from time to time rather than
-        being abandoned forever. Nothing is deleted: the row is reused. Returns the row count.
-        """
+        """Return ``failed`` rows last updated before ``cutoff`` to ``pending`` (fresh budget)."""
         timestamp = time.time() if now is None else now
         return await self.db.execute(
             """
-            UPDATE number_registry
-            SET status = ?, attempts = 0, next_attempt_at = ?, last_error = NULL, updated_at = ?
-            WHERE status = ? AND updated_at < ?
+            UPDATE numbers
+            SET state = ?, attempts = 0, next_attempt_at = ?, last_error = NULL, updated_at = ?
+            WHERE state = ? AND updated_at < ?
             """,
             (PENDING, timestamp, timestamp, FAILED, cutoff),
         )
 
-    async def requeue_failed(self, number: str) -> bool:
+    async def requeue_failed(self, number: str | int) -> bool:
         """Reset a single ``failed`` row to ``pending`` with a fresh retry budget."""
         rowcount = await self.db.execute(
             """
-            UPDATE number_registry
-            SET status = ?, attempts = 0, next_attempt_at = 0, last_error = NULL, updated_at = ?
-            WHERE phone_number = ? AND status = ?
+            UPDATE numbers
+            SET state = ?, attempts = 0, next_attempt_at = 0, last_error = NULL, updated_at = ?
+            WHERE number = ? AND state = ?
             """,
-            (PENDING, time.time(), number, FAILED),
+            (PENDING, time.time(), _key(number), FAILED),
         )
         return rowcount > 0

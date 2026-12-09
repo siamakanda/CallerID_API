@@ -15,6 +15,11 @@ EnvironmentFile=/etc/callerid-api.env
 # state assume one process.
 ExecStart=/opt/callerid-api/venv/bin/python -m callerid.app
 
+# The worker shares this process with the API; the in-process load gate is the real control.
+# These just keep the whole service from outranking system daemons on a busy host.
+Nice=5
+CPUWeight=100
+
 Restart=always
 RestartSec=5
 # Give the worker time to finish an in-flight batch and close SQLite cleanly.

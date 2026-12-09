@@ -1,0 +1,89 @@
+"""Tests for the synchronous SBC SwitchPortal JSON client (no network)."""
+
+from __future__ import annotations
+
+from requests.auth import HTTPBasicAuth
+
+from callerid.adapters.switchportal import SwitchPortalClient, _records
+
+
+class FakeResponse:
+    def __init__(self, payload):
+        self.payload = payload
+
+    def raise_for_status(self):
+        return None
+
+    def json(self):
+        return self.payload
+
+
+class FakeSession:
+    def __init__(self, payload):
+        self.payload = payload
+        self.calls = []
+        self.mounted = []
+        self.closed = False
+
+    def mount(self, prefix, adapter):
+        self.mounted.append(prefix)
+
+    def get(self, url, **kwargs):
+        self.calls.append((url, kwargs))
+        return FakeResponse(self.payload)
+
+    def close(self):
+        self.closed = True
+
+
+def test_fetch_page_joins_url_and_sends_json_params():
+    session = FakeSession({"data": [{"ani": "9138452432"}]})
+    client = SwitchPortalClient(
+        "https://portal.test/api/",
+        {"wireless": "/cdr/wireless"},
+        username="user",
+        password="pass",
+        session=session,
+    )
+
+    records = client.fetch_page("wireless", "2026-12-08T00:00:00Z", "2026-12-09T00:00:00Z", 1, 500)
+
+    assert records == [{"ani": "9138452432"}]
+    url, kwargs = session.calls[0]
+    assert url == "https://portal.test/api/cdr/wireless"
+    assert kwargs["params"] == {
+        "dt_from": "2026-12-08T00:00:00Z",
+        "dt_to": "2026-12-09T00:00:00Z",
+        "page": 1,
+        "per_page": 500,
+    }
+    assert isinstance(kwargs["auth"], HTTPBasicAuth)
+    assert kwargs["headers"]["Accept"] == "application/json"
+
+
+def test_priority_adds_duration_filter():
+    session = FakeSession([])
+    client = SwitchPortalClient(
+        "https://portal.test", {"priority": "/cdr/priority"}, token="tok", session=session
+    )
+
+    client.fetch_page("priority", "a", "b", 2, 100)
+
+    _, kwargs = session.calls[0]
+    assert kwargs["params"]["dur_min"] == 120
+    assert kwargs["auth"] is None
+    assert kwargs["headers"]["Authorization"] == "Bearer tok"
+
+
+def test_records_extracts_common_envelopes():
+    assert _records([{"a": 1}]) == [{"a": 1}]
+    assert _records({"results": [{"a": 1}]}) == [{"a": 1}]
+    assert _records({"data": {"items": [{"a": 1}]}}) == [{"a": 1}]
+    assert _records({"unexpected": []}) == []
+
+
+def test_close_closes_session():
+    session = FakeSession({})
+    client = SwitchPortalClient("https://portal.test", {"wireless": "/x"}, session=session)
+    client.close()
+    assert session.closed
