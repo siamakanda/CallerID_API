@@ -532,10 +532,13 @@ python -m callerid.jobs.cdr_sync --env-file /etc/callerid-api.env \
 - [x] `requests` SwitchPortal client (Basic auth), resumable CDR sync, daily scheduler,
   startup catch-up, pinned page size, hard run bounds, fail-loud schema checks.
 - [x] Deploy hardening: pre-migration backup, `TimeoutStartSec`, `.env` excluded, rollback doc.
-- [x] Real portal URL/paths, session login, `rows` envelope, `src_number` ANI; limited live
-  imports verified for all four sources (YouMail full, wireless/priority one page).
-- [ ] Full all-source day sync into the production DB.
-- [ ] Load test (`wrk`/`locust`) against the target RPS; document the result.
+- [x] Real portal URL/paths, session login, `rows` envelope, `src_number` ANI; full-day
+  all-source sync verified in a temp DB: 21,786 unique rows, all four sources `done` (168.9s).
+- [x] Production-DB migration rehearsed on a `.backup` copy: 873,774 rows migrated in 26.6s,
+  0 invalid, 20,970 blocked loaded into the index.
+- [x] Indicative load test: sequential 1,000 requests p50 3.2ms / p99 16.2ms; 5,000 requests at
+  concurrency 20 = 231 rps, p99 311ms (Python client, auth/rate limit off).
+- [ ] Agree the target RPS/p99 and compare against the production baseline.
 - [ ] Deploy the new branch and run the one-time DB migration off-peak.
 
 ## 16. Guardrails

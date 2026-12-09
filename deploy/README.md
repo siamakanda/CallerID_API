@@ -154,10 +154,11 @@ priority, and `dt_from`/`dt_to` in `YYYY-MM-DDTHH:MM` (`00:00`–`23:59`). Progr
 `job_runs`, so a crashed run resumes at the next page and a re-run is idempotent. The page size
 is pinned per run, so changing `CID_SWITCHPORTAL_PER_PAGE` cannot shift a resume.
 
-Set `CID_SWITCHPORTAL_ANI_FIELD` and `CID_SWITCHPORTAL_RECORDS_KEY` once the portal schema is
-known. A non-empty page with no valid ANIs, or an invalid ratio above
-`CID_CDR_MAX_INVALID_RATIO`, marks the run failed/partial instead of silently importing nothing.
-Verify the live shape without writing anything:
+The defaults already match SwitchPortal (`rows` / `src_number`); override
+`CID_SWITCHPORTAL_ANI_FIELD` / `CID_SWITCHPORTAL_RECORDS_KEY` only if the portal changes. A
+non-empty page with no valid ANIs, or an invalid ratio above `CID_CDR_MAX_INVALID_RATIO`, marks
+the run failed/partial instead of silently importing nothing. Verify the live shape without
+writing anything:
 
 ```bash
 sudo -u callerid /opt/callerid-api/venv/bin/python -m callerid.jobs.cdr_sync \
