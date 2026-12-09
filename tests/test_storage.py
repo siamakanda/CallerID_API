@@ -315,6 +315,25 @@ async def test_list_rejects_unknown_kind(registry):
         await registry.reports.list_numbers("bogus")
 
 
+async def test_lists_are_exclusive_after_a_flag_resolves_a_row(registry):
+    await registry.numbers.enqueue_if_new(NUMBER, now=0)
+    await registry.numbers.enqueue_if_new(OTHER, now=0)
+    await registry.numbers.add_flags_many([NUMBER], PRIORITY)
+    await registry.numbers.add_flags_many([OTHER], WIRELESS)
+
+    assert await registry.reports.list_numbers("pending") == []
+    assert await registry.reports.list_numbers("priority") == [
+        {"phone_number": NUMBER}
+    ]
+    assert await registry.reports.list_numbers("excluded") == [
+        {"phone_number": OTHER}
+    ]
+    counts = await registry.reports.counts()
+    assert counts[PENDING] == 0
+    assert counts["priority"] == 1
+    assert counts["excluded"] == 1
+
+
 async def test_total_rows_and_ping(registry):
     assert await registry.reports.ping() is True
     assert await registry.reports.total_rows() == 0

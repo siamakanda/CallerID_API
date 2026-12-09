@@ -9,7 +9,7 @@ import pytest
 from httpx import ASGITransport, AsyncClient
 
 from callerid.app import AppState, create_app
-from callerid.flags import ALLOWED
+from callerid.flags import ALLOWED, PRIORITY, WIRELESS
 from callerid.models import ScrapeResult
 from callerid.statuses import PENDING
 
@@ -180,6 +180,8 @@ async def test_stats_and_listings(app, client):
     assert stats["counts"]["whitelisted"] == 1
     assert stats["total_rows"] == 1
     assert "load" in stats
+    assert stats["buffer"]["capacity"] > 0
+    assert "dropped" in stats["buffer"]
 
     whitelist = (await client.get("/whitelist")).json()
     assert len(whitelist["numbers"]) == 1
@@ -187,6 +189,21 @@ async def test_stats_and_listings(app, client):
     assert (await client.get("/pending")).json()["numbers"] == []
     assert (await client.get("/failed")).json()["numbers"] == []
     assert (await client.get("/excludelist")).json()["numbers"] == []
+    assert (await client.get("/priority")).json()["numbers"] == []
+
+
+async def test_priority_and_blocked_rows_do_not_appear_as_pending(app, client):
+    registry = app.state.callerid.registry
+    await registry.numbers.enqueue_if_new("9138452432")
+    await registry.numbers.enqueue_if_new("9138452433")
+    await registry.numbers.add_flags_many(["9138452432"], PRIORITY)
+    await registry.numbers.add_flags_many(["9138452433"], WIRELESS)
+
+    assert (await client.get("/pending")).json()["numbers"] == []
+    priority = (await client.get("/priority")).json()["numbers"]
+    assert priority == [{"phone_number": "9138452432"}]
+    excluded = (await client.get("/excludelist")).json()["numbers"]
+    assert excluded == [{"phone_number": "9138452433"}]
 
 
 async def test_listing_rejects_out_of_range_limit(client):

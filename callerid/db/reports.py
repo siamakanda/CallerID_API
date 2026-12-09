@@ -5,20 +5,21 @@ from __future__ import annotations
 from typing import Any
 
 from callerid.db.database import Database
-from callerid.flags import ALLOWED, BLOCK_MASK, PRIORITY
+from callerid.flags import ALLOWED, BLOCK_MASK, NO_CHECK_MASK, PRIORITY
 from callerid.phone import format_national
 from callerid.statuses import ALL
 
-# List kinds exposed by /whitelist, /excludelist, /pending, /failed.
+# List kinds exposed by /whitelist, /excludelist, /pending, /failed, /priority.
 LIST_KINDS = frozenset({"whitelisted", "excluded", "pending", "checking", "failed", "priority"})
 
+# Membership is exclusive: a row that is already blocked or Priority is not "pending work".
 _LIST_SQL = {
-    "whitelisted": "(flags & ?) != 0 AND (flags & ?) = 0",
-    "excluded": "(flags & ?) != 0",
-    "pending": "state = 'pending'",
-    "checking": "state = 'checking'",
-    "failed": "state = 'failed'",
-    "priority": "(flags & ?) != 0",
+    "whitelisted": f"(flags & {ALLOWED}) != 0 AND (flags & {BLOCK_MASK}) = 0",
+    "excluded": f"(flags & {BLOCK_MASK}) != 0",
+    "pending": f"state = 'pending' AND (flags & {NO_CHECK_MASK}) = 0",
+    "checking": f"state = 'checking' AND (flags & {NO_CHECK_MASK}) = 0",
+    "failed": f"state = 'failed' AND (flags & {NO_CHECK_MASK}) = 0",
+    "priority": f"(flags & {PRIORITY}) != 0",
 }
 
 
@@ -27,26 +28,45 @@ class ReportRepository:
         self.db = db
 
     async def counts(self) -> dict[str, int]:
-        counts = {state: 0 for state in ALL}
-        rows = await self.db.fetch_all(
-            "SELECT state, COUNT(*) FROM numbers GROUP BY state"
-        )
-        for row in rows:
-            counts[row[0]] = row[1]
+        """State and flag counts.
 
+        ``pending``/``checking``/``failed`` use the same exclusive predicates as the list
+        endpoints, so a row already resolved by a flag is not counted as queued work.
+        """
+        counts = {state: 0 for state in ALL}
         row = await self.db.fetch_one(
             """
             SELECT
-                COALESCE(SUM(CASE WHEN (flags & ?) != 0 AND (flags & ?) = 0 THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN state = 'pending' AND (flags & ?) = 0
+                    THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN state = 'checking' AND (flags & ?) = 0
+                    THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN state = 'done' THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN state = 'failed' AND (flags & ?) = 0
+                    THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN (flags & ?) != 0 AND (flags & ?) = 0
+                    THEN 1 ELSE 0 END), 0),
                 COALESCE(SUM(CASE WHEN (flags & ?) != 0 THEN 1 ELSE 0 END), 0),
                 COALESCE(SUM(CASE WHEN (flags & ?) != 0 THEN 1 ELSE 0 END), 0)
             FROM numbers
             """,
-            (ALLOWED, BLOCK_MASK, BLOCK_MASK, PRIORITY),
+            (
+                NO_CHECK_MASK,
+                NO_CHECK_MASK,
+                NO_CHECK_MASK,
+                ALLOWED,
+                BLOCK_MASK,
+                BLOCK_MASK,
+                PRIORITY,
+            ),
         )
-        counts["whitelisted"] = row[0]
-        counts["excluded"] = row[1]
-        counts["priority"] = row[2]
+        counts["pending"] = row[0]
+        counts["checking"] = row[1]
+        counts["done"] = row[2]
+        counts["failed"] = row[3]
+        counts["whitelisted"] = row[4]
+        counts["excluded"] = row[5]
+        counts["priority"] = row[6]
         return counts
 
     async def total_rows(self) -> int:
@@ -65,23 +85,14 @@ class ReportRepository:
         if kind not in LIST_KINDS:
             raise ValueError(f"Invalid list kind: {kind}")
 
-        where = _LIST_SQL[kind]
-        params: list[Any] = []
-        if kind == "whitelisted":
-            params = [ALLOWED, BLOCK_MASK]
-        elif kind == "excluded":
-            params = [BLOCK_MASK]
-        elif kind == "priority":
-            params = [PRIORITY]
-
         rows = await self.db.fetch_all(
             f"""
             SELECT number FROM numbers
-            WHERE {where}
+            WHERE {_LIST_SQL[kind]}
             ORDER BY updated_at DESC
             LIMIT ? OFFSET ?
             """,
-            (*params, limit, offset),
+            (limit, offset),
         )
         return [{"phone_number": format_national(row[0])} for row in rows]
 

@@ -21,14 +21,17 @@ import sys
 from datetime import UTC, datetime
 from pathlib import Path
 
-# Display name -> SQL predicate over the new schema.
+from callerid.flags import ALLOWED, BLOCK_MASK, NO_CHECK_MASK, PRIORITY
+
+# Display name -> SQL predicate over the new schema. Must match ReportRepository: a row that
+# is already blocked or Priority is not counted as pending/checking/failed work.
 LIST_KIND = {
-    "whitelist": "(flags & 1) != 0 AND (flags & 60) = 0",
-    "excludelist": "(flags & 60) != 0",
-    "pending": "state = 'pending'",
-    "checking": "state = 'checking'",
-    "failed": "state = 'failed'",
-    "priority": "(flags & 2) != 0",
+    "whitelist": f"(flags & {ALLOWED}) != 0 AND (flags & {BLOCK_MASK}) = 0",
+    "excludelist": f"(flags & {BLOCK_MASK}) != 0",
+    "pending": f"state = 'pending' AND (flags & {NO_CHECK_MASK}) = 0",
+    "checking": f"state = 'checking' AND (flags & {NO_CHECK_MASK}) = 0",
+    "failed": f"state = 'failed' AND (flags & {NO_CHECK_MASK}) = 0",
+    "priority": f"(flags & {PRIORITY}) != 0",
 }
 
 STATE_ORDER = ["pending", "checking", "done", "failed"]
@@ -107,9 +110,10 @@ def _summary(conn: sqlite3.Connection) -> int:
 
     whitelisted, excluded, priority = conn.execute(
         "SELECT "
-        "COALESCE(SUM(CASE WHEN (flags & 1) != 0 AND (flags & 60) = 0 THEN 1 ELSE 0 END), 0), "
-        "COALESCE(SUM(CASE WHEN (flags & 60) != 0 THEN 1 ELSE 0 END), 0), "
-        "COALESCE(SUM(CASE WHEN (flags & 2) != 0 THEN 1 ELSE 0 END), 0) "
+        f"COALESCE(SUM(CASE WHEN (flags & {ALLOWED}) != 0 AND (flags & {BLOCK_MASK}) = 0 "
+        "THEN 1 ELSE 0 END), 0), "
+        f"COALESCE(SUM(CASE WHEN (flags & {BLOCK_MASK}) != 0 THEN 1 ELSE 0 END), 0), "
+        f"COALESCE(SUM(CASE WHEN (flags & {PRIORITY}) != 0 THEN 1 ELSE 0 END), 0) "
         "FROM numbers"
     ).fetchone()
 

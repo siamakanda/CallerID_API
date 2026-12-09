@@ -6,7 +6,7 @@ from typing import Any
 
 from fastapi import APIRouter, Query
 
-from callerid.http.deps import AuthRequired, LoadDep, RegistryDep
+from callerid.http.deps import AuthRequired, BufferDep, LoadDep, RegistryDep
 
 router = APIRouter()
 
@@ -22,12 +22,14 @@ async def _page(registry, kind: str, limit: int, offset: int) -> dict[str, Any]:
 async def stats(
     registry: RegistryDep,
     load: LoadDep,
+    buffer: BufferDep,
     _auth: AuthRequired,
 ) -> dict[str, Any]:
     return {
         "counts": await registry.reports.counts(),
         "total_rows": await registry.reports.total_rows(),
         "load": load.snapshot(),
+        "buffer": buffer.snapshot(),
     }
 
 
@@ -69,3 +71,13 @@ async def failed(
     offset: int = _OFFSET,
 ) -> dict[str, Any]:
     return await _page(registry, "failed", limit, offset)
+
+
+@router.get("/priority")
+async def priority(
+    registry: RegistryDep,
+    _auth: AuthRequired,
+    limit: int = _LIMIT,
+    offset: int = _OFFSET,
+) -> dict[str, Any]:
+    return await _page(registry, "priority", limit, offset)
