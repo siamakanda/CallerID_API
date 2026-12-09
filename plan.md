@@ -1,7 +1,8 @@
 # CallerID_API
 
-> **Status: implemented, tested, smoke-verified.** This document is the living description of
-> how the application works and how it was built. The original brief is preserved verbatim in
+> **Status: pre-smartAPI baseline.** This document describes the service as it existed before
+> the flags/CDR work. The current implementation contract is [AGENTS.md](./AGENTS.md); where
+> the two disagree, AGENTS.md wins. The original brief is preserved verbatim in
 > [Appendix A](#appendix-a--original-brief); the confirmed design decisions are in
 > [Appendix B](#appendix-b--confirmed-decisions).
 

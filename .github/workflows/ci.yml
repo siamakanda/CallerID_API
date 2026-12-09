@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, smartAPI]
   pull_request:
 
 jobs:

@@ -180,20 +180,30 @@ Create `numbers`, backfill in batches (~5k) during an off-peak window, after a b
 | `pending` | `pending` | none |
 | `checking` | `pending` | none (reclaimed) |
 
-- Idempotent: `INSERT ... ON CONFLICT(number) DO UPDATE SET flags = flags | excluded.flags`.
+- Idempotent: `INSERT ... ON CONFLICT(number) DO UPDATE SET flags = numbers.flags | excluded.flags`.
+  Duplicate canonical keys (e.g. a 10-digit and an 11-digit legacy spelling of the same number)
+  merge their flags instead of dropping one.
 - Preserve all verdict columns and `created_at`/`updated_at`.
-- Keep `number_registry` as `number_registry_legacy` for one release. Verify row counts and
-  flags distribution; only then drop it.
-- Never write to both tables after cutover.
+- The migration runs automatically inside `Database.connect()` on first start with the new
+  build, inside the write lock. `linux_deploy.sh` stops the service and takes a
+  `pre-migration-*.db` backup first.
+- Invalid rows are counted, sampled (masked) in the log, and left in
+  `number_registry_legacy`; `numbers` therefore holds the *valid* subset. Verify
+  `processed + invalid == legacy total` and the flag distribution in the startup log.
+- Keep `number_registry_legacy` as the audit/rollback source. Do not drop it while it holds
+  invalid rows; never write to both tables after cutover.
 
 ### 4.5 Compatibility views / queries
 
+Membership is exclusive: a row already resolved by a flag is not queued work.
+
 - `/whitelist` → `(flags & 1) != 0 AND (flags & 60) = 0`
 - `/excludelist` → `(flags & 60) != 0`
-- `/pending` → `state = 'pending'`
-- `/failed` → `state = 'failed'`
+- `/priority` → `(flags & 2) != 0`
+- `/pending` → `state = 'pending' AND (flags & 62) = 0`
+- `/failed` → `state = 'failed' AND (flags & 62) = 0`
 - Update `ReportRepository.counts()` and `callerid/cli.py` (`callerid-lists`) to query the new
-  columns. Keep the existing endpoint shapes.
+  columns with the same predicates. Keep the existing endpoint shapes.
 
 ---
 
@@ -315,14 +325,18 @@ class CdrClient(Protocol):
 
 The protocol is **synchronous** because it is backed by `requests`. The job calls it as
 `await asyncio.to_thread(client.fetch_page, ...)` so the blocking socket never stalls the API.
-All responses are JSON; accept a bare list or a `data`/`results`/`rows`/`items` envelope.
+All responses are JSON; accept a bare list or a `data`/`results`/`rows`/`items`/`records`
+envelope. `CID_SWITCHPORTAL_RECORDS_KEY` pins the envelope and
+`CID_SWITCHPORTAL_ANI_FIELD` pins the ANI field once documented. An unrecognized non-empty
+payload, a non-empty page with no valid ANIs, or an invalid ratio above
+`CID_CDR_MAX_INVALID_RATIO` marks the run failed/partial instead of silently importing nothing.
 Credentials are HTTP Basic (`PORTAL_USERNAME`/`PORTAL_PASSWORD`), with an optional bearer token.
 
 ### Sources
 
 | Source | Flag | Notes |
 |---|---|---|
-| `wireless_ani` | `WIRELESS` (8) | block |
+| `wireless` | `WIRELESS` (8) | block |
 | `dno` | `DNO` (16) | block |
 | `youmail` | `YOUMAIL` (32) | block |
 | `priority` (`dur_min=120`) | `PRIORITY` (2) | skip checks only |
@@ -335,24 +349,34 @@ Credentials are HTTP Basic (`PORTAL_USERNAME`/`PORTAL_PASSWORD`), with an option
 
 ### Job behavior (`callerid/jobs/cdr_sync.py`)
 
-- Runs daily at `CID_CDR_SYNC_HOUR_UTC` (default 07:00 UTC).
-- Window = **previous UTC day**: `[00:00, 24:00)`, computed at run time as ISO-8601
-  `dt_from`/`dt_to`. Never hardcode dates.
-- Use the largest `per_page` the API allows; pin it in `job_runs.per_page`.
+- Runs daily at `CID_CDR_SYNC_HOUR_UTC` (default 07:00 UTC). It also runs a catch-up
+  immediately on startup, so a restart after 07:00 cannot lose the previous day.
+- Window = **previous UTC day**: `[00:00, 24:00)`, computed per day as ISO-8601
+  `dt_from`/`dt_to`. Never hardcode dates. In addition to the previous day, retry
+  `partial`/`failed`/`running` days and backfill missing days within
+  `CID_CDR_CATCHUP_DAYS` (default 7).
+- Use the configured `CID_SWITCHPORTAL_PER_PAGE` (default 1000) and pin it in
+  `job_runs.per_page`. A resume must reuse the pinned value even if configuration changed.
 - Paginate until a page returns empty. Before fetching page `p`, read `job_runs`; if the run
-  is `done`, skip; if `partial`/`running`, resume at `last_page + 1`. Update `last_page` after
-  each committed batch.
-- Normalize ANIs → canonical `int`; skip invalid with a per-source counter.
+  is `done` and this is a scheduled run, skip; if `partial`/`running`/`failed`, resume at
+  `last_page + 1`. Update `last_page` after each committed batch.
+- Normalize ANIs → canonical `int`; persist `rows_seen`/`rows_imported`/`rows_invalid` in
+  `job_runs` and skip invalid rows with a per-page log line.
 - Upsert in batches (~1,000) with OR semantics:
-  `INSERT ... ON CONFLICT(number) DO UPDATE SET flags = flags | excluded.flags, updated_at = ...`.
+  `INSERT ... ON CONFLICT(number) DO UPDATE SET flags = numbers.flags | excluded.flags, ...`.
 - After each committed batch, add newly blocked numbers to `BlockIndex`.
 - If `PRIORITY` is set, resolve pending/checking rows to `done` without scraping.
-- Load-aware start: if `load.should_pause()` at the scheduled time, retry every few minutes
-  until `CID_CDR_SYNC_DEADLINE_MINUTES` (default 60); then mark the run `failed` and log.
+- Gate on CPU pressure only (`load.should_pause_cpu()`), not the in-flight request guard:
+  otherwise a busy API starves the sync. Wait until `CID_CDR_SYNC_DEADLINE_MINUTES` while
+  paused, then mark the run `partial`.
+- Hard bounds: `CID_CDR_RUN_MAX_MINUTES` and `CID_CDR_MAX_PAGES` stop a slow or misbehaving
+  portal; both mark the run `partial`.
 - HTTP: `requests.Session` with a retrying `HTTPAdapter`, timeouts, exponential backoff, and
-  honoring `429` `Retry-After`. Call it via `asyncio.to_thread`.
+  honoring `429` `Retry-After`. Call it via `asyncio.to_thread`. Error messages must not include
+  the request URL/query string.
 - One run per source at a time (`job_runs` + an asyncio lock).
 - Status transitions: `running` → `done` | `partial` | `failed`, with `error` recorded.
+  `partial` means resumable and is retried by the catch-up pass.
 
 ---
 
@@ -371,9 +395,15 @@ Extend `callerid/settings.py` (keep validation in `__post_init__`):
 | `CID_SWITCHPORTAL_USERNAME` / `PORTAL_USERNAME` | *(required for sync)* | Basic auth user |
 | `CID_SWITCHPORTAL_PASSWORD` / `PORTAL_PASSWORD` | *(required for sync)* | Basic auth password; never log |
 | `CID_SWITCHPORTAL_TOKEN` | *(empty)* | optional bearer token instead of Basic |
-| `CID_SWITCHPORTAL_PER_PAGE` | API max | page size |
+| `CID_SWITCHPORTAL_PER_PAGE` | `1000` | page size, pinned per run |
+| `CID_SWITCHPORTAL_ANI_FIELD` | *(empty)* | portal ANI field; set it in production |
+| `CID_SWITCHPORTAL_RECORDS_KEY` | *(empty)* | response envelope key; set it in production |
+| `CID_CDR_MAX_INVALID_RATIO` | `0.5` | mark a page partial above this invalid fraction |
 | `CID_CDR_SYNC_HOUR_UTC` | `7` | daily hour (0–23) |
-| `CID_CDR_SYNC_DEADLINE_MINUTES` | `60` | load-aware retry deadline |
+| `CID_CDR_SYNC_DEADLINE_MINUTES` | `60` | load-pause retry deadline |
+| `CID_CDR_CATCHUP_DAYS` | `7` | retry/backfill incomplete days |
+| `CID_CDR_RUN_MAX_MINUTES` | `180` | hard wall-clock bound per run (0 disables) |
+| `CID_CDR_MAX_PAGES` | `10000` | hard page bound per source |
 | `CID_BLOCK_INDEX` | `set` | index implementation name (future: `roaring`, `bloom`) |
 | `CID_MAX_GENERATE_ATTEMPTS` | `50` | unchanged |
 
@@ -414,8 +444,13 @@ Functional:
 - [ ] Transient scraper errors defer with backoff and never exclude.
 - [ ] CDR sync imports the previous UTC day, paginates to empty, resumes after a crash, and is
       idempotent on re-run (same flags, no duplicates, no cleared bits).
-- [ ] `job_runs` reflects `running`/`partial`/`done`/`failed` correctly.
-- [ ] Migration preserves row counts and maps statuses/flags exactly as §4.4.
+- [ ] A restart after the scheduled hour catches up the previous/incomplete days.
+- [ ] A non-empty page with no valid ANIs fails the run instead of marking it done.
+- [ ] `job_runs` reflects `running`/`partial`/`done`/`failed` correctly and records
+      seen/imported/invalid counters.
+- [ ] Migration accounts for every legacy row (`processed + invalid == total`), merges
+      duplicate canonical keys, and maps statuses/flags exactly as §4.4. `numbers` holds all
+      valid rows; invalid rows remain in `number_registry_legacy`.
 
 Non-functional:
 
@@ -431,14 +466,17 @@ Non-functional:
 ## 13. Test plan (minimum)
 
 - `tests/test_flags.py` — bit values, precedence, OR-only.
-- `tests/test_generation.py` — RangeTable state bias, distribution parity, exhaustion.
+- `tests/test_generator.py` — RangeTable state bias, distribution parity, exhaustion.
 - `tests/test_block_index.py` — add/contains/rebuild, no removal.
-- `tests/test_buffer.py` — batch flush, dedupe, drop-on-full, shutdown flush.
-- `tests/test_storage.py` — migration mapping, partial-index claim, priority exclusion.
-- `tests/test_cdr_sync.py` — window computation, pagination, resume, idempotency, invalid ANI,
-  priority resolution, 429/backoff.
-- `tests/test_app.py` — hot path with DB unavailable, list endpoints over flags, 503 on
-  exhaustion.
+- `tests/test_buffer.py` — batch flush, drop-on-full, shutdown flush, stop accepting.
+- `tests/test_storage.py` — migration mapping/duplicates, partial-index claim, priority/block
+  exclusion, stuck-row resolution, job resume/pinning.
+- `tests/test_cdr_sync.py` — window computation, pagination, resume/pinned page size,
+  idempotency, invalid ANI, fail-loud schema drift, catch-up, bounds, priority resolution.
+- `tests/test_switchportal.py` — envelope/field extraction, auth, redacted HTTP errors.
+- `tests/test_settings.py` — dotenv opt-in.
+- `tests/test_app.py` — hot path with DB unavailable, list endpoints over flags, `/priority`,
+  buffer stats, 503 on exhaustion.
 - `tests/test_cli.py` — new columns/queries.
 
 ---
@@ -451,17 +489,24 @@ python -m pytest tests -q
 ruff check callerid tests
 python -m callerid.app            # dev server, single worker
 
-# migration dry run (off-peak, after backup)
+# backup before the automatic startup migration (linux_deploy.sh does this)
 sqlite3 DB '.backup /var/backups/callerid-api/pre-migration.db'
+
+# verify the live portal shape without writing
+python -m callerid.jobs.cdr_sync --source wireless --day YYYY-MM-DD
 ```
 
 ## 15. Implementation status (smartAPI)
 
-- [x] Flags model + `numbers`/`job_runs` schema + legacy migration (keyset, idempotent).
+- [x] Flags model + `numbers`/`job_runs` schema + legacy migration (keyset, idempotent,
+  verified, duplicate-merging).
 - [x] In-memory `BlockIndex`, bounded buffer, DB-free `/generate`.
-- [x] Load gate 75/60 @ 1s, worker priority skip, OR-only filing.
-- [x] `requests` SwitchPortal client (Basic auth), resumable CDR sync, daily scheduler.
-- [ ] Real portal URL + endpoint paths (`CID_SWITCHPORTAL_URL`, `CID_CDR_PATH_*`) and a live sync.
+- [x] Load gate 75/60 @ 1s, worker priority/block skip, OR-only filing.
+- [x] `requests` SwitchPortal client (Basic auth), resumable CDR sync, daily scheduler,
+  startup catch-up, pinned page size, hard run bounds, fail-loud schema checks.
+- [x] Deploy hardening: pre-migration backup, `TimeoutStartSec`, `.env` excluded, rollback doc.
+- [ ] Real portal URL + endpoint paths + ANI field/envelope (`CID_SWITCHPORTAL_*`,
+  `CID_CDR_PATH_*`) and a live sync.
 - [ ] Load test (`wrk`/`locust`) against the target RPS; document the result.
 - [ ] Deploy the new branch and run the one-time DB migration off-peak.
 
@@ -472,3 +517,5 @@ sqlite3 DB '.backup /var/backups/callerid-api/pre-migration.db'
 - Never guess external URLs, credentials, or API schemas. Ask or read local docs.
 - Keep the single-worker constraint: no in-memory state that assumes multiple processes.
 - Prefer small, reviewable commits; one build step per commit.
+- `.env` is dev-only (`CID_LOAD_DOTENV=1`) and must never be deployed; production config lives
+  in `/etc/callerid-api.env`.
