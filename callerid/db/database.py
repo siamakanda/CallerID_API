@@ -21,6 +21,8 @@ logger = logging.getLogger(__name__)
 
 def _mask(value: object) -> str:
     digits = "".join(ch for ch in str(value) if ch.isdigit())
+    if not digits:
+        return "<no-digits>"
     return "*" * max(0, len(digits) - 4) + digits[-4:]
 
 MIGRATION_BATCH = 5_000
