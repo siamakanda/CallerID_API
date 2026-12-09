@@ -13,16 +13,45 @@ ENV/
 callerid/data/*.db
 callerid/data/*.db-wal
 callerid/data/*.db-shm
+callerid/data/*.db-journal
+callerid/data/*.db.gz
+*.sqlite
+*.sqlite3
+*.sqlite-journal
+*.db-journal
+
+# Logs
+*.log
+logs/
+
+# Backups and patch leftovers
+*.bak
+*.backup
+*.orig
+*.rej
 
 # Test / tooling caches
 .pytest_cache/
 .coverage
+.coverage.*
 coverage.xml
+coverage/
 htmlcov/
 .mypy_cache/
 .ruff_cache/
+.pyright/
+.hypothesis/
+.tox/
+.nox/
 
-# Editor / OS
+# Packaging
+build/
+dist/
+*.egg-info/
+.eggs/
+
+# Process / editor / OS
+*.pid
 .vscode/
 .idea/
 *.swp
