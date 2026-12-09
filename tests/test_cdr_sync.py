@@ -78,7 +78,7 @@ def test_previous_utc_day_window():
 
 
 def test_normalize_records_accepts_common_fields_and_counts_invalid():
-    numbers, skipped = normalize_records(
+    numbers, invalid = normalize_records(
         [
             {"ani": "19138452432"},
             {"phone_number": "9138452432"},
@@ -87,7 +87,12 @@ def test_normalize_records_accepts_common_fields_and_counts_invalid():
         ]
     )
     assert numbers == [9138452432, 9138452432]
-    assert skipped == 2
+    assert invalid == 2
+
+
+def test_normalize_records_honours_configured_field_and_numeric_anis():
+    assert normalize_records([{"ani": "9138452432"}], ani_field="caller_id") == ([], 1)
+    assert normalize_records([{"ani": 9138452432.0}]) == ([9138452432], 0)
 
 
 async def test_paginates_flags_and_marks_the_run_done(registry, make_settings):
@@ -116,6 +121,9 @@ async def test_paginates_flags_and_marks_the_run_done(registry, make_settings):
     run = await registry.jobs.get("cdr_sync", "2026-12-08", "wireless")
     assert run["status"] == "done"
     assert run["last_page"] == 2
+    assert run["rows_seen"] == 3
+    assert run["rows_imported"] == 3
+    assert run["rows_invalid"] == 0
 
 
 async def test_invalid_anis_are_skipped(registry, make_settings):
@@ -127,6 +135,45 @@ async def test_invalid_anis_are_skipped(registry, make_settings):
 
     assert await registry.numbers.get_flags("9138452432") == WIRELESS
     assert await registry.reports.total_rows() == 1
+
+
+async def test_nonempty_page_with_no_valid_anis_fails_loudly(registry, make_settings):
+    settings = cdr_settings(make_settings)
+    client = FakeClient({"wireless": {1: [{"unexpected": "value"}], 2: []}})
+    job = CdrSyncJob(registry, client, settings, FakeLoad())
+
+    results = await job.run(now=FIXED)
+
+    assert results["wireless"] == "failed"
+    run = await registry.jobs.get("cdr_sync", "2026-12-08", "wireless")
+    assert run["status"] == FAILED
+    assert "no valid ANIs" in run["error"]
+    assert run["last_page"] == 0
+    assert run["rows_seen"] == 1
+    assert run["rows_invalid"] == 1
+
+
+async def test_high_invalid_ratio_marks_partial_without_advancing(registry, make_settings):
+    settings = cdr_settings(make_settings, cdr_max_invalid_ratio=0.2)
+    client = FakeClient(
+        {
+            "wireless": {
+                1: [{"ani": "9138452432"}, {"ani": "123"}, {"ani": "456"}],
+                2: [],
+            }
+        }
+    )
+    job = CdrSyncJob(registry, client, settings, FakeLoad())
+
+    results = await job.run(now=FIXED)
+
+    assert results["wireless"] == "partial"
+    run = await registry.jobs.get("cdr_sync", "2026-12-08", "wireless")
+    assert run["status"] == PARTIAL
+    assert "invalid ANI ratio" in run["error"]
+    assert run["last_page"] == 0
+    assert run["rows_imported"] == 0
+    assert await registry.numbers.get_flags("9138452432") is None
 
 
 async def test_resumes_from_last_committed_page_with_pinned_per_page(registry, make_settings):

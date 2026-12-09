@@ -132,6 +132,9 @@ class Settings:
     switchportal_username: str = ""
     switchportal_password: str = ""
     switchportal_per_page: int = 1_000
+    switchportal_ani_field: str = ""
+    switchportal_records_key: str = ""
+    cdr_max_invalid_ratio: float = 0.5
     cdr_path_wireless: str = ""
     cdr_path_dno: str = ""
     cdr_path_youmail: str = ""
@@ -179,6 +182,8 @@ class Settings:
             raise ValueError("cdr_max_pages must be at least 1")
         if self.switchportal_per_page < 1:
             raise ValueError("switchportal_per_page must be positive")
+        if not 0.0 <= self.cdr_max_invalid_ratio <= 1.0:
+            raise ValueError("cdr_max_invalid_ratio must be between 0 and 1")
 
     @property
     def cdr_paths(self) -> dict[str, str]:
@@ -242,6 +247,9 @@ def load_settings() -> Settings:
             ("CID_SWITCHPORTAL_PASSWORD", "PORTAL_PASSWORD"), ""
         ),
         switchportal_per_page=_env_int("CID_SWITCHPORTAL_PER_PAGE", 1_000),
+        switchportal_ani_field=_env_str("CID_SWITCHPORTAL_ANI_FIELD", ""),
+        switchportal_records_key=_env_str("CID_SWITCHPORTAL_RECORDS_KEY", ""),
+        cdr_max_invalid_ratio=_env_float("CID_CDR_MAX_INVALID_RATIO", 0.5),
         cdr_path_wireless=_env_str("CID_CDR_PATH_WIRELESS", ""),
         cdr_path_dno=_env_str("CID_CDR_PATH_DNO", ""),
         cdr_path_youmail=_env_str("CID_CDR_PATH_YOUMAIL", ""),

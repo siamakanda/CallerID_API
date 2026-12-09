@@ -70,6 +70,7 @@ class AppState:
                 username=settings.switchportal_username,
                 password=settings.switchportal_password,
                 token=settings.switchportal_token,
+                records_key=settings.switchportal_records_key,
             )
             self.cdr_job = CdrSyncJob(
                 self.registry, self.cdr_client, settings, self.load, self.block_index

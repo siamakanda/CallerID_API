@@ -34,24 +34,54 @@ class CdrClient(Protocol):
     def close(self) -> None: ...  # pragma: no cover
 
 
-def _records(payload: Any) -> list[dict[str, Any]]:
+def _find_records(payload: Any, keys: tuple[str, ...]) -> list[dict[str, Any]] | None:
+    if not isinstance(payload, dict):
+        return None
+    for key in keys:
+        value = payload.get(key)
+        if isinstance(value, list):
+            return [item for item in value if isinstance(item, dict)]
+        if isinstance(value, dict):
+            nested = _find_records(value, keys)
+            if nested is not None:
+                return nested
+    return None
+
+
+def _records(payload: Any, records_key: str = "") -> list[dict[str, Any]]:
     """Extract the record list from a JSON response.
 
-    Accepts a bare list or a common envelope (``data``/``results``/``rows``/``items``), including
-    one level of nesting, so the client is resilient to minor API shape differences.
+    A bare list is accepted; otherwise the configured ``records_key`` (preferred) or a common
+    envelope key is used, including one level of nesting. An unrecognized non-empty payload is
+    an error rather than an empty page: silently treating a schema change as "done" is worse
+    than a failed run that an operator can see.
     """
+    if payload is None:
+        return []
     if isinstance(payload, list):
-        return [item for item in payload if isinstance(item, dict)]
-    if isinstance(payload, dict):
-        for key in _RECORD_KEYS:
-            value = payload.get(key)
-            if isinstance(value, list):
-                return [item for item in value if isinstance(item, dict)]
+        records = [item for item in payload if isinstance(item, dict)]
+        if payload and not records:
+            raise ValueError("Portal returned a list without object records")
+        return records
+    if not isinstance(payload, dict):
+        raise TypeError(f"Unexpected portal response type: {type(payload).__name__}")
+
+    keys = (records_key,) if records_key else _RECORD_KEYS
+    records = _find_records(payload, keys)
+    if records is None and records_key:
+        # A configured key may sit under an envelope we do not know.
+        for value in payload.values():
             if isinstance(value, dict):
-                for nested in _RECORD_KEYS:
-                    nested_value = value.get(nested)
-                    if isinstance(nested_value, list):
-                        return [item for item in nested_value if isinstance(item, dict)]
+                records = _find_records(value, keys)
+                if records is not None:
+                    break
+    if records is not None:
+        return records
+    if payload:
+        configured = (
+            f" (CID_SWITCHPORTAL_RECORDS_KEY={records_key!r})" if records_key else ""
+        )
+        raise ValueError(f"Unrecognized portal response envelope{configured}")
     return []
 
 
@@ -66,10 +96,12 @@ class SwitchPortalClient:
         token: str = "",
         timeout: float = 30.0,
         session: requests.Session | None = None,
+        records_key: str = "",
     ) -> None:
         self._base_url = base_url
         self._paths = {name: path for name, path in paths.items() if path}
         self._timeout = timeout
+        self._records_key = records_key
         self._auth: HTTPBasicAuth | None = None
         self._headers: dict[str, str] = {"Accept": "application/json"}
 
@@ -118,7 +150,7 @@ class SwitchPortalClient:
             timeout=self._timeout,
         )
         response.raise_for_status()
-        return _records(response.json())
+        return _records(response.json(), self._records_key)
 
     def close(self) -> None:
         self._session.close()

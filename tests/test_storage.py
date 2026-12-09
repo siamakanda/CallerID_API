@@ -52,7 +52,9 @@ async def test_schema_has_numbers_and_job_tables(registry):
     assert "numbers" in names
     assert "job_runs" in names
     assert "idx_numbers_due" in names
-    assert "idx_numbers_state" in names
+    assert "idx_numbers_state_updated" in names
+    assert "idx_numbers_whitelist" in names
+    assert "idx_numbers_state" not in names
 
 
 # -- numbers -----------------------------------------------------------------
@@ -387,6 +389,57 @@ async def test_legacy_migration_maps_statuses_and_flags(tmp_path):
         await registry.close()
 
 
-def test_migration_batches_do_not_double_count(tmp_path):
-    # Covered functionally above; this asserts the canonical key helper used by the migration.
+async def test_legacy_migration_merges_duplicate_canonical_keys(tmp_path):
+    path = tmp_path / "dupes.db"
+    conn = sqlite3.connect(path)
+    conn.executescript(LEGACY_SCHEMA)
+    conn.executemany(
+        "INSERT INTO number_registry VALUES (?, ?, ?, NULL, NULL, NULL, NULL, NULL, 0, 0, NULL, 1, 2)",
+        [
+            ("9138452432", "whitelisted", "Positive"),
+            ("19138452432", "excluded", "Negative"),
+        ],
+    )
+    conn.commit()
+    conn.close()
+
+    registry = Registry(path)
+    await registry.open()
+    try:
+        assert await registry.numbers.get_flags(NUMBER) == ALLOWED | RK_EXCLUDE
+        assert await registry.reports.total_rows() == 1
+    finally:
+        await registry.close()
+
+
+async def test_job_run_columns_are_added_to_an_older_table(tmp_path):
+    path = tmp_path / "oldjob.db"
+    conn = sqlite3.connect(path)
+    conn.executescript(
+        """
+        CREATE TABLE job_runs (
+            job TEXT NOT NULL, day TEXT NOT NULL, source TEXT NOT NULL,
+            per_page INTEGER NOT NULL, last_page INTEGER NOT NULL DEFAULT 0,
+            status TEXT NOT NULL, error TEXT, updated_at REAL NOT NULL,
+            PRIMARY KEY (job, day, source)
+        );
+        """
+    )
+    conn.commit()
+    conn.close()
+
+    registry = Registry(path)
+    await registry.open()
+    try:
+        columns = {
+            row["name"]
+            for row in await registry.db.fetch_all("PRAGMA table_info(job_runs)")
+        }
+        assert {"rows_seen", "rows_imported", "rows_invalid"} <= columns
+    finally:
+        await registry.close()
+
+
+def test_migration_batches_do_not_double_count():
+    # Asserts the canonical key helper used by the migration.
     assert to_number("9138452432") == NUMBER_INT

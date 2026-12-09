@@ -13,9 +13,15 @@ from pathlib import Path
 
 import aiosqlite
 
+from callerid.flags import ALLOWED, BLOCK_MASK, PRIORITY, RK_EXCLUDE
 from callerid.phone import InvalidCid, to_number
 
 logger = logging.getLogger(__name__)
+
+
+def _mask(value: object) -> str:
+    digits = "".join(ch for ch in str(value) if ch.isdigit())
+    return "*" * max(0, len(digits) - 4) + digits[-4:]
 
 MIGRATION_BATCH = 5_000
 MIGRATION_COMMIT_ROWS = 50_000
@@ -40,17 +46,22 @@ CREATE TABLE IF NOT EXISTS numbers (
 
 CREATE INDEX IF NOT EXISTS idx_numbers_due
     ON numbers(next_attempt_at) WHERE state = 'pending';
-CREATE INDEX IF NOT EXISTS idx_numbers_state ON numbers(state);
+CREATE INDEX IF NOT EXISTS idx_numbers_state_updated ON numbers(state, updated_at);
+CREATE INDEX IF NOT EXISTS idx_numbers_whitelist
+    ON numbers(updated_at) WHERE (flags & 1) != 0 AND (flags & 60) = 0;
 
 CREATE TABLE IF NOT EXISTS job_runs (
-    job        TEXT NOT NULL,
-    day        TEXT NOT NULL,
-    source     TEXT NOT NULL,
-    per_page   INTEGER NOT NULL,
-    last_page  INTEGER NOT NULL DEFAULT 0,
-    status     TEXT    NOT NULL,
-    error      TEXT,
-    updated_at REAL    NOT NULL,
+    job           TEXT NOT NULL,
+    day           TEXT NOT NULL,
+    source        TEXT NOT NULL,
+    per_page      INTEGER NOT NULL,
+    last_page     INTEGER NOT NULL DEFAULT 0,
+    status        TEXT    NOT NULL,
+    error         TEXT,
+    rows_seen     INTEGER NOT NULL DEFAULT 0,
+    rows_imported INTEGER NOT NULL DEFAULT 0,
+    rows_invalid  INTEGER NOT NULL DEFAULT 0,
+    updated_at    REAL    NOT NULL,
     PRIMARY KEY (job, day, source)
 );
 """
@@ -82,10 +93,30 @@ class Database:
         await conn.execute("PRAGMA synchronous=NORMAL")
         await conn.execute("PRAGMA busy_timeout=5000")
         await conn.executescript(SCHEMA)
+        # Older smartAPI builds created this redundant index; the composite
+        # (state, updated_at) index covers the same lookups.
+        await conn.execute("DROP INDEX IF EXISTS idx_numbers_state")
         await conn.commit()
         self._conn = conn
 
+        await self._ensure_job_columns()
         await self._migrate_legacy()
+
+    async def _ensure_job_columns(self) -> None:
+        """Add CDR counter columns to a ``job_runs`` table created by an older build."""
+        async with self.conn.execute("PRAGMA table_info(job_runs)") as cursor:
+            columns = {row["name"] for row in await cursor.fetchall()}
+        additions = {
+            "rows_seen": "INTEGER NOT NULL DEFAULT 0",
+            "rows_imported": "INTEGER NOT NULL DEFAULT 0",
+            "rows_invalid": "INTEGER NOT NULL DEFAULT 0",
+        }
+        for name, ddl in additions.items():
+            if name not in columns:
+                await self.conn.execute(
+                    f"ALTER TABLE job_runs ADD COLUMN {name} {ddl}"
+                )
+        await self.conn.commit()
 
     async def close(self) -> None:
         if self._conn is not None:
@@ -122,8 +153,9 @@ class Database:
                 return
 
             total = (await self._fetch_one("SELECT COUNT(*) FROM number_registry"))[0]
-            copied = 0
-            skipped = 0
+            processed = 0
+            invalid = 0
+            invalid_samples: list[str] = []
             since_commit = 0
             last_rowid = -1
 
@@ -150,14 +182,16 @@ class Database:
                     try:
                         number = to_number(row["phone_number"])
                     except (InvalidCid, TypeError, ValueError):
-                        skipped += 1
+                        invalid += 1
+                        if len(invalid_samples) < 5:
+                            invalid_samples.append(_mask(row["phone_number"]))
                         continue
 
                     status = row["status"]
                     if status == "whitelisted":
-                        flag = 1
+                        flag = ALLOWED
                     elif status == "excluded":
-                        flag = 4
+                        flag = RK_EXCLUDE
                     else:
                         flag = 0
                     state = {
@@ -188,17 +222,40 @@ class Database:
                 if values:
                     async with self.conn.executemany(
                         """
-                        INSERT OR IGNORE INTO numbers (
+                        INSERT INTO numbers (
                             number, flags, state, attempts, next_attempt_at, reputation,
                             robokiller_status, user_reports, total_calls, last_call, scraped_at,
                             last_error, created_at, updated_at
                         )
                         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        ON CONFLICT(number) DO UPDATE SET
+                            flags = numbers.flags | excluded.flags,
+                            state = CASE
+                                WHEN numbers.state = 'done' OR excluded.state = 'done'
+                                THEN 'done' ELSE excluded.state END,
+                            attempts = CASE
+                                WHEN numbers.state = 'done' THEN numbers.attempts
+                                ELSE excluded.attempts END,
+                            next_attempt_at = CASE
+                                WHEN numbers.state = 'done' THEN numbers.next_attempt_at
+                                ELSE excluded.next_attempt_at END,
+                            reputation = COALESCE(numbers.reputation, excluded.reputation),
+                            robokiller_status = COALESCE(
+                                numbers.robokiller_status, excluded.robokiller_status),
+                            user_reports = COALESCE(numbers.user_reports, excluded.user_reports),
+                            total_calls = COALESCE(numbers.total_calls, excluded.total_calls),
+                            last_call = COALESCE(numbers.last_call, excluded.last_call),
+                            scraped_at = COALESCE(numbers.scraped_at, excluded.scraped_at),
+                            last_error = CASE
+                                WHEN numbers.state = 'done' THEN numbers.last_error
+                                ELSE excluded.last_error END,
+                            created_at = MIN(numbers.created_at, excluded.created_at),
+                            updated_at = MAX(numbers.updated_at, excluded.updated_at)
                         """,
                         values,
                     ) as cursor:
                         await cursor.fetchall()
-                    copied += len(values)
+                    processed += len(values)
                     since_commit += len(values)
                     if since_commit >= MIGRATION_COMMIT_ROWS:
                         await self.conn.commit()
@@ -220,13 +277,35 @@ class Database:
                 )
                 await self.conn.commit()
 
-            logger.warning(
-                "Migrated legacy registry: %d/%d rows processed, %d invalid rows left in "
-                "number_registry_legacy",
-                copied,
-                total,
-                skipped,
+            numbers_total = (await self._fetch_one("SELECT COUNT(*) FROM numbers"))[0]
+            distribution = await self._fetch_one(
+                "SELECT "
+                "COALESCE(SUM((flags & ?) != 0), 0), "
+                "COALESCE(SUM((flags & ?) != 0), 0), "
+                "COALESCE(SUM((flags & ?) != 0), 0) "
+                "FROM numbers",
+                (ALLOWED, BLOCK_MASK, PRIORITY),
             )
+            logger.warning(
+                "Migrated legacy registry: %d/%d valid rows, %d invalid; "
+                "%d rows in numbers (allowed=%d, blocked=%d, priority=%d)",
+                processed,
+                total,
+                invalid,
+                numbers_total,
+                distribution[0],
+                distribution[1],
+                distribution[2],
+            )
+            if invalid_samples:
+                logger.warning("Invalid legacy rows (masked): %s", invalid_samples)
+            if processed + invalid != total:
+                logger.error(
+                    "Migration row accounting mismatch: processed=%d + invalid=%d != total=%d",
+                    processed,
+                    invalid,
+                    total,
+                )
 
     # -- writes / reads ------------------------------------------------------
 

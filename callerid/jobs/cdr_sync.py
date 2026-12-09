@@ -102,20 +102,33 @@ def next_run_at(now: datetime, hour_utc: int) -> datetime:
     return target
 
 
-def normalize_records(records: list[dict[str, Any]]) -> tuple[list[int], int]:
-    """Extract canonical ANIs, counting rows that cannot be normalized."""
+def normalize_records(
+    records: list[dict[str, Any]], ani_field: str | None = None
+) -> tuple[list[int], int]:
+    """Extract canonical ANIs, counting rows that cannot be normalized.
+
+    ``ani_field`` pins the portal's ANI key once it is known. Without it, a short list of
+    common names is tried; configure the field for production so schema drift fails loudly
+    instead of silently importing nothing.
+    """
+    keys = (ani_field,) if ani_field else _ANI_KEYS
     numbers: list[int] = []
-    skipped = 0
+    invalid = 0
     for record in records:
+        if not isinstance(record, dict):
+            invalid += 1
+            continue
         raw = next(
-            (record[key] for key in _ANI_KEYS if record.get(key) not in (None, "")),
+            (record[key] for key in keys if record.get(key) not in (None, "")),
             None,
         )
+        if isinstance(raw, float) and raw.is_integer():
+            raw = int(raw)
         try:
             numbers.append(to_number(raw))
         except (InvalidCid, TypeError, ValueError):
-            skipped += 1
-    return numbers, skipped
+            invalid += 1
+    return numbers, invalid
 
 
 class CdrSyncJob:
@@ -292,12 +305,59 @@ class CdrSyncJob:
                     await self.registry.jobs.finish(JOB_NAME, day, source.name, DONE)
                     return "done"
 
-                numbers, invalid = normalize_records(records)
-                if numbers:
-                    await self.registry.numbers.upsert_flags_many(numbers, source.flag)
-                    if source.flag & BLOCK_MASK and self.block_index is not None:
-                        self.block_index.add_many(numbers)
+                numbers, invalid = normalize_records(
+                    records, self.settings.switchportal_ani_field or None
+                )
+                if not numbers:
+                    await self.registry.jobs.add_counts(
+                        JOB_NAME,
+                        day,
+                        source.name,
+                        seen=len(records),
+                        imported=0,
+                        invalid=invalid,
+                    )
+                    await self.registry.jobs.finish(
+                        JOB_NAME,
+                        day,
+                        source.name,
+                        FAILED,
+                        f"no valid ANIs on page {page} ({invalid}/{len(records)} invalid); "
+                        "check CID_SWITCHPORTAL_ANI_FIELD / response envelope",
+                    )
+                    return "failed"
 
+                ratio = invalid / len(records)
+                if ratio > self.settings.cdr_max_invalid_ratio:
+                    await self.registry.jobs.add_counts(
+                        JOB_NAME,
+                        day,
+                        source.name,
+                        seen=len(records),
+                        imported=0,
+                        invalid=invalid,
+                    )
+                    await self.registry.jobs.finish(
+                        JOB_NAME,
+                        day,
+                        source.name,
+                        PARTIAL,
+                        f"invalid ANI ratio {invalid}/{len(records)} on page {page}",
+                    )
+                    return "partial"
+
+                await self.registry.numbers.upsert_flags_many(numbers, source.flag)
+                if source.flag & BLOCK_MASK and self.block_index is not None:
+                    self.block_index.add_many(numbers)
+
+                await self.registry.jobs.add_counts(
+                    JOB_NAME,
+                    day,
+                    source.name,
+                    seen=len(records),
+                    imported=len(numbers),
+                    invalid=invalid,
+                )
                 await self.registry.jobs.set_page(
                     JOB_NAME, day, source.name, page, RUNNING
                 )
@@ -361,3 +421,68 @@ class CdrSyncJob:
             raise
         except Exception:
             logger.exception("CDR sync run failed; will retry on the next tick")
+
+
+def main(argv: list[str] | None = None) -> int:
+    """Fetch one live page and report its shape without importing anything.
+
+    Usage:
+        python -m callerid.jobs.cdr_sync --source wireless --day 2026-12-08
+    """
+    import argparse
+
+    from callerid.adapters.switchportal import SwitchPortalClient
+    from callerid.settings import load_settings
+
+    parser = argparse.ArgumentParser(
+        prog="python -m callerid.jobs.cdr_sync",
+        description="Dry-run one SBC SwitchPortal CDR page (no database writes).",
+    )
+    parser.add_argument("--source", required=True, choices=[s.name for s in SOURCES])
+    parser.add_argument("--day", help="YYYY-MM-DD (default: previous UTC day)")
+    parser.add_argument("--page", type=int, default=1)
+    parser.add_argument("--per-page", type=int, default=None)
+    args = parser.parse_args(argv)
+
+    settings = load_settings()
+    if not settings.cdr_sync_configured:
+        print("CDR sync is not configured (URL/auth/paths missing).")
+        return 2
+    if not settings.cdr_paths.get(args.source):
+        print(f"No CDR path configured for source {args.source!r}.")
+        return 2
+
+    day = args.day or previous_utc_day()[0]
+    dt_from, dt_to = utc_day_window(day)
+    per_page = args.per_page or settings.switchportal_per_page
+    client = SwitchPortalClient(
+        settings.switchportal_url,
+        settings.cdr_paths,
+        username=settings.switchportal_username,
+        password=settings.switchportal_password,
+        token=settings.switchportal_token,
+        records_key=settings.switchportal_records_key,
+    )
+    try:
+        records = client.fetch_page(args.source, dt_from, dt_to, args.page, per_page)
+    except Exception as exc:  # noqa: BLE001 - CLI reports and exits
+        print(f"Fetch failed: {exc}")
+        return 1
+    finally:
+        client.close()
+
+    print(f"day={day} source={args.source} page={args.page} per_page={per_page}")
+    print(f"records={len(records)}")
+    if records:
+        print("keys=" + ",".join(sorted(records[0].keys())))
+        numbers, invalid = normalize_records(
+            records, settings.switchportal_ani_field or None
+        )
+        print(f"valid_anis={len(numbers)} invalid={invalid}")
+        if numbers:
+            print(f"first_masked=******{numbers[0] % 10_000:04d}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

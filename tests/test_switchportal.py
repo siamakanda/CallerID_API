@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import pytest
 from requests.auth import HTTPBasicAuth
 
 from callerid.adapters.switchportal import SwitchPortalClient, _records
@@ -79,7 +80,17 @@ def test_records_extracts_common_envelopes():
     assert _records([{"a": 1}]) == [{"a": 1}]
     assert _records({"results": [{"a": 1}]}) == [{"a": 1}]
     assert _records({"data": {"items": [{"a": 1}]}}) == [{"a": 1}]
-    assert _records({"unexpected": []}) == []
+    assert _records({}) == []
+
+
+def test_records_uses_configured_key_and_nesting():
+    assert _records({"payload": {"rows": [{"a": 1}]}}, "rows") == [{"a": 1}]
+    assert _records({"rows": [{"a": 1}]}, "rows") == [{"a": 1}]
+
+
+def test_unrecognized_nonempty_envelope_is_an_error():
+    with pytest.raises(ValueError, match="Unrecognized portal response envelope"):
+        _records({"unexpected": []})
 
 
 def test_close_closes_session():

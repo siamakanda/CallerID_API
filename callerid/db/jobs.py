@@ -75,7 +75,8 @@ class JobRepository:
             await self.db.execute(
                 """
                 UPDATE job_runs
-                SET per_page = ?, last_page = 0, status = ?, error = NULL, updated_at = ?
+                SET per_page = ?, last_page = 0, status = ?, error = NULL,
+                    rows_seen = 0, rows_imported = 0, rows_invalid = 0, updated_at = ?
                 WHERE job = ? AND day = ? AND source = ?
                 """,
                 (per_page, RUNNING, time.time(), job, day, source),
@@ -92,6 +93,27 @@ class JobRepository:
             (RUNNING, time.time(), job, day, source),
         )
         return JobStart(last_page=existing["last_page"], per_page=pinned)
+
+    async def add_counts(
+        self,
+        job: str,
+        day: str,
+        source: str,
+        *,
+        seen: int,
+        imported: int,
+        invalid: int,
+    ) -> None:
+        """Accumulate per-page import counters for operations and schema-drift alerts."""
+        await self.db.execute(
+            """
+            UPDATE job_runs
+            SET rows_seen = rows_seen + ?, rows_imported = rows_imported + ?,
+                rows_invalid = rows_invalid + ?, updated_at = ?
+            WHERE job = ? AND day = ? AND source = ?
+            """,
+            (seen, imported, invalid, time.time(), job, day, source),
+        )
 
     async def set_page(
         self, job: str, day: str, source: str, last_page: int, status: str = RUNNING
