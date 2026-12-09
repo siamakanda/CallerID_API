@@ -46,6 +46,8 @@ async def app(settings):
             await task
     state._tasks = []
     await state.buffer.stop()
+    # Tests drive the buffer explicitly via flush_now(); keep put() available.
+    state.buffer._accepting = True
     try:
         yield instance
     finally:

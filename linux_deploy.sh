@@ -45,10 +45,16 @@ id -u "$SERVICE_USER" >/dev/null 2>&1 || \
 install -d -o "$SERVICE_USER" -g "$SERVICE_USER" -m 750 "$DATA_DIR"
 
 # --- 3. deploy the code ------------------------------------------------------
+log "Stopping ${SERVICE_NAME} before syncing code"
+systemctl stop "${SERVICE_NAME}.service" 2>/dev/null || true
+
 log "Syncing code to $APP_DIR"
 install -d "$APP_DIR"
 rsync -a --delete \
-    --exclude 'venv' --exclude '__pycache__' --exclude '*.pyc' \
+    --exclude 'venv' --exclude '.venv' \
+    --exclude '.env' --exclude '.env.*' \
+    --exclude '.git' --exclude '.pytest_cache' --exclude '.ruff_cache' \
+    --exclude '.mypy_cache' --exclude '__pycache__' --exclude '*.pyc' \
     "$SRC_DIR/" "$APP_DIR/"
 chown -R "$SERVICE_USER:$SERVICE_USER" "$APP_DIR"
 
@@ -152,16 +158,50 @@ Environment=HOME=${DATA_DIR}
 EOF
 systemctl daemon-reload
 systemctl enable "${SERVICE_NAME}.service"
+
+# --- 6b. pre-migration backup ------------------------------------------------
+# The new build migrates number_registry -> numbers on first start. Keep a
+# consistent snapshot so a failed migration can be rolled back.
+DB_PATH="$(grep -E '^CID_DB_PATH=' "$ENV_FILE" 2>/dev/null | tail -1 | cut -d= -f2- || true)"
+DB_PATH="${DB_PATH:-$DATA_DIR/callerid.db}"
+BACKUP_FILE=""
+if [[ -f "$DB_PATH" ]]; then
+    BACKUP_DIR="/var/backups/callerid-api"
+    install -d -m 750 "$BACKUP_DIR"
+    BACKUP_FILE="$BACKUP_DIR/pre-migration-$(date +%Y%m%d-%H%M%S).db"
+    log "Backing up $DB_PATH -> $BACKUP_FILE"
+    sqlite3 "$DB_PATH" ".backup '$BACKUP_FILE'"
+    chmod 600 "$BACKUP_FILE"
+else
+    log "No database at $DB_PATH yet; skipping pre-migration backup"
+fi
+
 systemctl restart "${SERVICE_NAME}.service"
 
 log "Waiting for the service to become healthy"
-for _ in $(seq 1 30); do
+HEALTHY=0
+for _ in $(seq 1 60); do
     if curl -fsS "http://127.0.0.1:${APP_PORT}/health" >/dev/null 2>&1; then
+        HEALTHY=1
         echo "    health OK"
         break
     fi
     sleep 1
 done
+if [[ "$HEALTHY" != "1" ]]; then
+    systemctl status "${SERVICE_NAME}.service" --no-pager || true
+    journalctl -u "${SERVICE_NAME}.service" -n 50 --no-pager || true
+    if [[ -n "$BACKUP_FILE" ]]; then
+        die "service did not become healthy. After stopping it, restore with: sqlite3 '$DB_PATH' \".restore '$BACKUP_FILE'\""
+    fi
+    die "service did not become healthy"
+fi
+
+if [[ -f "$DB_PATH" ]]; then
+    log "Registry after migration"
+    sqlite3 "$DB_PATH" "SELECT 'numbers=' || COUNT(*) FROM numbers;"
+    sqlite3 "$DB_PATH" "SELECT 'legacy=' || COUNT(*) FROM number_registry_legacy;" 2>/dev/null || true
+fi
 
 # --- 7. nginx reverse proxy --------------------------------------------------
 log "Configuring nginx for $DOMAIN"

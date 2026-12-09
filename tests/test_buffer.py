@@ -49,6 +49,17 @@ async def test_run_flushes_in_the_background_and_stops_cleanly():
     assert buffer.snapshot()["queued"] == 0
 
 
+async def test_stop_stops_accepting_new_items():
+    async def flush(numbers):
+        return None
+
+    buffer = NumberBuffer(flush, maxsize=10)
+    await buffer.stop()
+
+    assert buffer.put(1) is False
+    assert buffer.dropped == 1
+
+
 async def test_flush_failure_requeues_while_running():
     attempts: list[list[int]] = []
 

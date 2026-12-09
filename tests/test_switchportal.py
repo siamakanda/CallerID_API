@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import pytest
+import requests
 from requests.auth import HTTPBasicAuth
 
-from callerid.adapters.switchportal import SwitchPortalClient, _records
+from callerid.adapters.switchportal import PortalError, SwitchPortalClient, _records
 
 
 class FakeResponse:
@@ -98,3 +99,29 @@ def test_close_closes_session():
     client = SwitchPortalClient("https://portal.test", {"wireless": "/x"}, session=session)
     client.close()
     assert session.closed
+
+
+def test_http_error_is_redacted():
+    class ErrorResponse(FakeResponse):
+        status_code = 500
+
+        def raise_for_status(self):
+            raise requests.HTTPError(
+                "500 Server Error for url: https://portal.test/cdr?page=1", response=self
+            )
+
+    class ErrorSession(FakeSession):
+        def get(self, url, **kwargs):
+            return ErrorResponse({})
+
+    client = SwitchPortalClient(
+        "https://portal.test", {"wireless": "/x"}, session=ErrorSession({})
+    )
+
+    with pytest.raises(PortalError) as info:
+        client.fetch_page("wireless", "a", "b", 1, 100)
+
+    message = str(info.value)
+    assert "HTTP 500" in message
+    assert "page=1" not in message
+    assert "portal.test" not in message

@@ -62,9 +62,12 @@ def _env_str_any(names: tuple[str, ...], default: str = "") -> str:
 def _load_dotenv(path: Path | None = None) -> None:
     """Load a local ``.env`` without overriding already-set environment variables.
 
-    Minimal parser: ``KEY=VALUE`` lines, optional quotes, ``#`` comments. The deploy path uses
-    systemd's ``EnvironmentFile`` instead; this exists so local development can use ``.env``.
+    Disabled unless ``CID_LOAD_DOTENV=1``. Production uses systemd's ``EnvironmentFile``; this
+    opt-in exists so local development can use ``.env`` without a stray file silently
+    supplying credentials to a deployed service.
     """
+    if os.environ.get("CID_LOAD_DOTENV", "").strip().lower() not in ("1", "true", "yes", "on"):
+        return
     env_path = path or (PROJECT_ROOT / ".env")
     try:
         lines = env_path.read_text(encoding="utf-8").splitlines()

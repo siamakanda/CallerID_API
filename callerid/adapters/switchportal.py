@@ -26,6 +26,10 @@ PRIORITY_DURATION_MIN = 120
 _RECORD_KEYS = ("data", "results", "rows", "items", "records")
 
 
+class PortalError(RuntimeError):
+    """Portal failure with a message that never includes the query string."""
+
+
 class CdrClient(Protocol):
     def fetch_page(
         self, source: str, dt_from: str, dt_to: str, page: int, per_page: int
@@ -149,7 +153,11 @@ class SwitchPortalClient:
             headers=self._headers,
             timeout=self._timeout,
         )
-        response.raise_for_status()
+        try:
+            response.raise_for_status()
+        except requests.HTTPError as exc:
+            status = exc.response.status_code if exc.response is not None else "unknown"
+            raise PortalError(f"portal returned HTTP {status}") from None
         return _records(response.json(), self._records_key)
 
     def close(self) -> None:

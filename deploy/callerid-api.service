@@ -25,6 +25,8 @@ RestartSec=5
 # Give the worker time to finish an in-flight batch and close SQLite cleanly.
 KillSignal=SIGTERM
 TimeoutStopSec=30
+# The first start after the schema migration can take longer than systemd's 90s default.
+TimeoutStartSec=300
 
 # --- Hardening --------------------------------------------------------------
 NoNewPrivileges=true

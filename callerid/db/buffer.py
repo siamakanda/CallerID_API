@@ -28,6 +28,7 @@ class NumberBuffer:
         self._queue: asyncio.Queue[int] = asyncio.Queue(maxsize=maxsize)
         self._batch_size = batch_size
         self._stop = asyncio.Event()
+        self._accepting = True
         self._task: asyncio.Task | None = None
         self.dropped = 0
         self.flushed = 0
@@ -35,6 +36,9 @@ class NumberBuffer:
 
     def put(self, number: int) -> bool:
         """Queue a number without blocking. False means it was dropped."""
+        if not self._accepting:
+            self.dropped += 1
+            return False
         try:
             self._queue.put_nowait(number)
             return True
@@ -46,14 +50,22 @@ class NumberBuffer:
 
     def start(self) -> None:
         if self._task is None:
+            self._accepting = True
             self._task = asyncio.create_task(self.run(), name="number-buffer")
 
     async def stop(self) -> None:
+        self._accepting = False
         self._stop.set()
         if self._task is not None:
             try:
                 await asyncio.wait_for(self._task, timeout=5.0)
             except TimeoutError:
+                remaining = self._queue.qsize()
+                if remaining:
+                    self.dropped += remaining
+                    logger.warning(
+                        "Shutdown flush timed out; dropped %d queued numbers", remaining
+                    )
                 self._task.cancel()
             self._task = None
 

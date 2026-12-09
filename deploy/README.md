@@ -106,8 +106,8 @@ point an uptime monitor at it.
 |---|---|---|---|
 | GET | `/generate?cid=` | yes | Returns an 11-digit number |
 | GET | `/health` | no | `OK` or `503 UNHEALTHY` |
-| GET | `/stats` | yes | Status counts, rows, CPU/pause state |
-| GET | `/whitelist`, `/excludelist`, `/pending`, `/failed` | yes | Paged inspection |
+| GET | `/stats` | yes | State/flag counts, rows, CPU/pause state, buffer counters |
+| GET | `/whitelist`, `/excludelist`, `/pending`, `/failed`, `/priority` | yes | Paged inspection |
 
 Interactive API docs are disabled in production.
 
@@ -122,12 +122,43 @@ previous UTC day (07:00 by default, `CID_CDR_SYNC_HOUR_UTC`):
 Credentials are HTTP Basic: `CID_SWITCHPORTAL_USERNAME` / `CID_SWITCHPORTAL_PASSWORD`
 (`PORTAL_USERNAME` / `PORTAL_PASSWORD` also work), or `CID_SWITCHPORTAL_TOKEN` for a bearer
 token. Progress is recorded in `job_runs`, so a crashed run resumes at the next page and a
-re-run is idempotent. Endpoint paths must come from the portal documentation — do not guess.
-Leave the URL empty to disable the job.
+re-run is idempotent. The page size is pinned per run, so changing
+`CID_SWITCHPORTAL_PER_PAGE` cannot shift a resume.
+
+Set `CID_SWITCHPORTAL_ANI_FIELD` and `CID_SWITCHPORTAL_RECORDS_KEY` once the portal schema is
+known. A non-empty page with no valid ANIs, or an invalid ratio above
+`CID_CDR_MAX_INVALID_RATIO`, marks the run failed/partial instead of silently importing nothing.
+Verify the live shape without writing anything:
+
+```bash
+sudo -u callerid /opt/callerid-api/venv/bin/python -m callerid.jobs.cdr_sync \
+    --source wireless --day 2026-12-08
+```
+
+The job catches up on startup and retries incomplete days for `CID_CDR_CATCHUP_DAYS` (default
+7). `CID_CDR_RUN_MAX_MINUTES` and `CID_CDR_MAX_PAGES` bound a misbehaving portal. Endpoint paths
+must come from the portal documentation — do not guess. Leave the URL empty to disable the job.
 
 **Cutover note:** the new schema migration renames `number_registry` to
-`number_registry_legacy`. Stop the old service before starting this build against the same
-database, and take a backup first. Never run old and new code against one DB at the same time.
+`number_registry_legacy`. `linux_deploy.sh` stops the service and takes a
+`/var/backups/callerid-api/pre-migration-*.db` snapshot before the first start. Verify with:
+
+```bash
+sqlite3 /var/lib/callerid-api/callerid.db \
+  "SELECT COUNT(*) FROM numbers; SELECT COUNT(*) FROM number_registry_legacy;"
+```
+
+If the health check fails, stop the service and restore:
+
+```bash
+sudo systemctl stop callerid-api
+sudo sqlite3 /var/lib/callerid-api/callerid.db \
+  ".restore '/var/backups/callerid-api/pre-migration-YYYYmmdd-HHMMSS.db'"
+```
+
+Never run old and new code against one DB at the same time. `.env` is a local-development
+convenience only (`CID_LOAD_DOTENV=1`); it is excluded from deployment. Production credentials
+belong in `/etc/callerid-api.env`.
 
 ## Tuning notes
 
