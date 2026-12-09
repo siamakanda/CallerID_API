@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from datetime import UTC, datetime
 
 import pytest
@@ -313,6 +314,26 @@ async def test_max_pages_bounds_a_misbehaving_portal(registry, make_settings):
     run = await registry.jobs.get("cdr_sync", "2026-12-08", "wireless")
     assert run["status"] == PARTIAL
     assert "max pages" in run["error"]
+
+
+async def test_run_daily_catches_up_before_sleeping(registry, make_settings):
+    settings = cdr_settings(make_settings, cdr_catchup_days=0)
+    client = FakeClient({"wireless": {1: [{"ani": "9138452432"}], 2: []}})
+    job = CdrSyncJob(registry, client, settings, FakeLoad())
+    job.clock = lambda: FIXED
+
+    sleeps: list[float] = []
+
+    async def stop_after_sleep(delay):
+        sleeps.append(delay)
+        raise asyncio.CancelledError
+
+    job.sleep = stop_after_sleep
+    with pytest.raises(asyncio.CancelledError):
+        await job.run_daily()
+
+    assert client.calls, "startup catch-up should run immediately"
+    assert sleeps == [30 * 60.0]  # 06:30 -> 07:00
 
 
 def test_next_run_at():
