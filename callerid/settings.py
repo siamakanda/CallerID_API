@@ -162,6 +162,8 @@ class Settings:
     cdr_catchup_days: int = 7
     cdr_run_max_minutes: int = 180
     cdr_max_pages: int = 10_000
+    cdr_retry_minutes: int = 15
+    cdr_retry_attempts: int = 3
 
     def __post_init__(self) -> None:
         if not self.cpu_low < self.cpu_high:
@@ -198,6 +200,10 @@ class Settings:
             raise ValueError("cdr_run_max_minutes must not be negative")
         if self.cdr_max_pages < 1:
             raise ValueError("cdr_max_pages must be at least 1")
+        if self.cdr_retry_minutes < 0:
+            raise ValueError("cdr_retry_minutes must not be negative")
+        if self.cdr_retry_attempts < 0:
+            raise ValueError("cdr_retry_attempts must not be negative")
         if self.switchportal_per_page < 1:
             raise ValueError("switchportal_per_page must be positive")
         if self.switchportal_auth not in ("session", "token", "basic"):
@@ -281,4 +287,6 @@ def load_settings() -> Settings:
         cdr_catchup_days=_env_int("CID_CDR_CATCHUP_DAYS", 7),
         cdr_run_max_minutes=_env_int("CID_CDR_RUN_MAX_MINUTES", 180),
         cdr_max_pages=_env_int("CID_CDR_MAX_PAGES", 10_000),
+        cdr_retry_minutes=_env_int("CID_CDR_RETRY_MINUTES", 15),
+        cdr_retry_attempts=_env_int("CID_CDR_RETRY_ATTEMPTS", 3),
     )

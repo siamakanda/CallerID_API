@@ -6,7 +6,13 @@ from typing import Any
 
 from fastapi import APIRouter, Query
 
-from callerid.http.deps import AuthRequired, BufferDep, LoadDep, RegistryDep
+from callerid.http.deps import (
+    AuthRequired,
+    BlockIndexDep,
+    BufferDep,
+    LoadDep,
+    RegistryDep,
+)
 
 router = APIRouter()
 
@@ -23,6 +29,7 @@ async def stats(
     registry: RegistryDep,
     load: LoadDep,
     buffer: BufferDep,
+    block_index: BlockIndexDep,
     _auth: AuthRequired,
 ) -> dict[str, Any]:
     return {
@@ -30,6 +37,7 @@ async def stats(
         "total_rows": await registry.reports.total_rows(),
         "load": load.snapshot(),
         "buffer": buffer.snapshot(),
+        "blocked_index": len(block_index),
     }
 
 

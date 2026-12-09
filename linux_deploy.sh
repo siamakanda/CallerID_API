@@ -20,17 +20,22 @@ SERVICE_USER="${SERVICE_USER:-callerid}"
 ENV_FILE="${ENV_FILE:-/etc/callerid-api.env}"
 DOMAIN="${DOMAIN:-cidapi.autovoiceintegration.com}"
 APP_PORT="${APP_PORT:-5002}"
-AUTH_REQUIRED="${AUTH_REQUIRED:-false}"
-RATE_LIMIT_ENABLED="${RATE_LIMIT_ENABLED:-false}"
+AUTH_REQUIRED="${AUTH_REQUIRED:-true}"
+RATE_LIMIT_ENABLED="${RATE_LIMIT_ENABLED:-true}"
 SKIP_TLS="${SKIP_TLS:-0}"
 
 log() { printf '\n==> %s\n' "$*"; }
 warn() { printf 'WARNING: %s\n' "$*" >&2; }
 die() { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
 
+# If a deploy step fails after the service was stopped, try to bring it back.
+trap 'systemctl start "${SERVICE_NAME}.service" 2>/dev/null || true' EXIT
+
 # --- preconditions -----------------------------------------------------------
 [[ ${EUID:-1} -eq 0 ]] || die "run as root: sudo bash linux_deploy.sh"
 [[ -f "$SRC_DIR/callerid/app.py" ]] || die "run from the repo root (callerid/app.py not found)"
+python3 -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 11) else 1)' \
+    || die "Python 3.11+ is required by the application"
 
 # --- 1. system packages ------------------------------------------------------
 log "Installing system packages"
@@ -134,7 +139,9 @@ CID_CDR_PATH_YOUMAIL=/api/admin/v1/cdrs/search
 CID_CDR_PATH_PRIORITY=/api/admin/v1/cdrs/search
 CID_CDR_SYNC_HOUR_UTC=7
 CID_CDR_SYNC_DEADLINE_MINUTES=60
-CID_CDR_CATCHUP_DAYS=7
+CID_CDR_CATCHUP_DAYS=1
+CID_CDR_RETRY_MINUTES=15
+CID_CDR_RETRY_ATTEMPTS=3
 CID_CDR_RUN_MAX_MINUTES=180
 CID_CDR_MAX_PAGES=10000
 CID_CDR_MAX_INVALID_RATIO=0.5
@@ -167,6 +174,10 @@ systemctl enable "${SERVICE_NAME}.service"
 # consistent snapshot so a failed migration can be rolled back.
 DB_PATH="$(grep -E '^CID_DB_PATH=' "$ENV_FILE" 2>/dev/null | tail -1 | cut -d= -f2- || true)"
 DB_PATH="${DB_PATH:-$DATA_DIR/callerid.db}"
+if [[ -f "$DB_PATH" ]]; then
+    chown "$SERVICE_USER:$SERVICE_USER" "$DB_PATH" "$DB_PATH-wal" "$DB_PATH-shm" 2>/dev/null || true
+    chmod 600 "$DB_PATH" "$DB_PATH-wal" "$DB_PATH-shm" 2>/dev/null || true
+fi
 BACKUP_FILE=""
 if [[ -f "$DB_PATH" ]]; then
     BACKUP_DIR="/var/backups/callerid-api"
@@ -251,6 +262,7 @@ server {
     add_header X-Content-Type-Options "nosniff" always;
     add_header X-Frame-Options "DENY" always;
     add_header Referrer-Policy "no-referrer" always;
+    add_header Strict-Transport-Security "max-age=31536000" always;
 
     location = /health {
         access_log off;

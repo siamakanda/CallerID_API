@@ -55,8 +55,9 @@ class NumberRepository:
         return flags is not None and is_allowed(flags)
 
     async def blocked_numbers(self) -> list[int]:
+        # Inline the constant so SQLite can use idx_numbers_blocked.
         rows = await self.db.fetch_all(
-            "SELECT number FROM numbers WHERE (flags & ?) != 0", (BLOCK_MASK,)
+            f"SELECT number FROM numbers WHERE (flags & {BLOCK_MASK}) != 0"
         )
         return [row[0] for row in rows]
 

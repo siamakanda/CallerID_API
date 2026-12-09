@@ -339,6 +339,38 @@ async def test_run_daily_catches_up_before_sleeping(registry, make_settings):
     assert sleeps == [30 * 60.0]  # 06:30 -> 07:00
 
 
+async def test_run_with_retries_recovers_from_a_transient_failure(
+    registry, make_settings
+):
+    settings = cdr_settings(
+        make_settings, cdr_retry_minutes=1, cdr_retry_attempts=2
+    )
+    job = CdrSyncJob(registry, FakeClient(), settings, FakeLoad())
+    calls: list[int] = []
+    outcomes = [
+        {"2026-12-08": {"wireless": FAILED}},
+        {"2026-12-08": {"wireless": "done"}},
+    ]
+
+    async def fake_run_due():
+        calls.append(1)
+        return outcomes[len(calls) - 1]
+
+    sleeps: list[float] = []
+
+    async def fake_sleep(seconds):
+        sleeps.append(seconds)
+
+    job.run_due = fake_run_due  # type: ignore[method-assign]
+    job.sleep = fake_sleep
+
+    result = await job._run_with_retries()
+
+    assert result == {"2026-12-08": {"wireless": "done"}}
+    assert len(calls) == 2
+    assert sleeps == [60]
+
+
 def test_next_run_at():
     assert next_run_at(FIXED, 7).isoformat() == "2026-12-09T07:00:00+00:00"
     after = datetime(2026, 12, 9, 7, 30, tzinfo=UTC)

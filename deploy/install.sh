@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Provision CallerID_API on a Debian/Ubuntu VPS. Run as root from the repo root.
+# Legacy manual provisioning. Prefer the idempotent ../linux_deploy.sh, which also handles
+# nginx/TLS, the pre-migration backup, health verification, and rollback guidance.
 #
 #   sudo bash deploy/install.sh
 #
@@ -16,6 +17,11 @@ if [[ $EUID -ne 0 ]]; then
     echo "Run as root: sudo bash deploy/install.sh" >&2
     exit 1
 fi
+
+python3 -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 11) else 1)' || {
+    echo "Python 3.11+ is required by the application" >&2
+    exit 1
+}
 
 if [[ ! -f "$APP_DIR/callerid/app.py" ]]; then
     echo "Repo not found at $APP_DIR. Copy the project there first." >&2

@@ -10,6 +10,9 @@ from __future__ import annotations
 
 from collections.abc import Iterable
 
+#: Log a capacity warning when the set grows past this size (contract review threshold).
+SIZE_WARN_THRESHOLD = 4_000_000
+
 
 class BlockIndex:
     def __init__(self, numbers: Iterable[int] = ()) -> None:

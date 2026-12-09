@@ -54,6 +54,8 @@ async def test_schema_has_numbers_and_job_tables(registry):
     assert "idx_numbers_due" in names
     assert "idx_numbers_state_updated" in names
     assert "idx_numbers_whitelist" in names
+    assert "idx_numbers_blocked" in names
+    assert "idx_numbers_priority" in names
     assert "idx_numbers_state" not in names
 
 

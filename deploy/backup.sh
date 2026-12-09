@@ -6,13 +6,22 @@
 #
 # Restore:
 #   systemctl stop callerid-api
-#   cp /var/backups/callerid-api/callerid-<stamp>.db /var/lib/callerid-api/callerid.db
+#   gunzip -c /var/backups/callerid-api/callerid-<stamp>.db.gz > /var/lib/callerid-api/callerid.db
 #   rm -f /var/lib/callerid-api/callerid.db-wal /var/lib/callerid-api/callerid.db-shm
 #   chown callerid:callerid /var/lib/callerid-api/callerid.db
+#   chmod 600 /var/lib/callerid-api/callerid.db
 #   systemctl start callerid-api
 set -euo pipefail
 
-DB="/var/lib/callerid-api/callerid.db"
+ENV_FILE="${ENV_FILE:-/etc/callerid-api.env}"
+if [[ -f "$ENV_FILE" ]]; then
+    set -a
+    # shellcheck disable=SC1090
+    source "$ENV_FILE"
+    set +a
+fi
+
+DB="${CID_DB_PATH:-/var/lib/callerid-api/callerid.db}"
 BACKUP_DIR="/var/backups/callerid-api"
 KEEP_DAYS=14
 
@@ -27,7 +36,9 @@ TARGET="$BACKUP_DIR/callerid-$STAMP.db"
 
 # .backup produces a transactionally consistent copy without stopping the service.
 sqlite3 "$DB" ".backup '$TARGET'"
+chmod 600 "$TARGET"
 gzip -f "$TARGET"
+chmod 600 "$TARGET.gz"
 
 # Prune old backups.
 find "$BACKUP_DIR" -name 'callerid-*.db.gz' -mtime "+$KEEP_DAYS" -delete

@@ -407,7 +407,7 @@ class CdrSyncJob:
 
         # Catch up immediately on startup: a restart after the scheduled hour must not
         # lose the previous day.
-        await self._run_safely()
+        await self._run_with_retries()
 
         while True:
             now = self.clock().astimezone(UTC)
@@ -415,15 +415,46 @@ class CdrSyncJob:
             delay = max((target - now).total_seconds(), 0.0)
             logger.info("Next CDR sync at %s", target.isoformat())
             await self.sleep(delay)
-            await self._run_safely()
+            await self._run_with_retries()
 
-    async def _run_safely(self) -> None:
+    @staticmethod
+    def _retryable(results: dict[str, dict[str, str]] | None) -> bool:
+        if results is None:
+            return True
+        if not results:
+            return False
+        return any(
+            status in (PARTIAL, FAILED)
+            for day in results.values()
+            for status in day.values()
+        )
+
+    async def _run_with_retries(self) -> dict[str, dict[str, str]] | None:
+        """Retry partial/failed runs a few times before waiting for the next daily tick."""
+        results = await self._run_safely()
+        if self.settings.cdr_retry_minutes <= 0:
+            return results
+        attempts = 0
+        while self._retryable(results) and attempts < self.settings.cdr_retry_attempts:
+            attempts += 1
+            logger.warning(
+                "CDR sync incomplete; retrying in %d minutes (attempt %d/%d)",
+                self.settings.cdr_retry_minutes,
+                attempts,
+                self.settings.cdr_retry_attempts,
+            )
+            await self.sleep(self.settings.cdr_retry_minutes * 60)
+            results = await self._run_safely()
+        return results
+
+    async def _run_safely(self) -> dict[str, dict[str, str]] | None:
         try:
-            await self.run_due()
+            return await self.run_due()
         except asyncio.CancelledError:
             raise
         except Exception:
             logger.exception("CDR sync run failed; will retry on the next tick")
+            return None
 
 
 def main(argv: list[str] | None = None) -> int:

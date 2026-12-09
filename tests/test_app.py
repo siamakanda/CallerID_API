@@ -184,6 +184,7 @@ async def test_stats_and_listings(app, client):
     assert "load" in stats
     assert stats["buffer"]["capacity"] > 0
     assert "dropped" in stats["buffer"]
+    assert stats["blocked_index"] == 0
 
     whitelist = (await client.get("/whitelist")).json()
     assert len(whitelist["numbers"]) == 1

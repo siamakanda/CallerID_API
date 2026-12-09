@@ -51,6 +51,10 @@ CREATE INDEX IF NOT EXISTS idx_numbers_due
 CREATE INDEX IF NOT EXISTS idx_numbers_state_updated ON numbers(state, updated_at);
 CREATE INDEX IF NOT EXISTS idx_numbers_whitelist
     ON numbers(updated_at) WHERE (flags & 1) != 0 AND (flags & 60) = 0;
+CREATE INDEX IF NOT EXISTS idx_numbers_blocked
+    ON numbers(updated_at) WHERE (flags & 60) != 0;
+CREATE INDEX IF NOT EXISTS idx_numbers_priority
+    ON numbers(updated_at) WHERE (flags & 2) != 0;
 
 CREATE TABLE IF NOT EXISTS job_runs (
     job           TEXT NOT NULL,

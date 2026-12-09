@@ -20,7 +20,7 @@ from callerid.adapters.switchportal import SwitchPortalClient
 from callerid.checking.maintenance import Maintenance
 from callerid.checking.scraper import ScraperAdapter
 from callerid.checking.worker import CheckWorker
-from callerid.db.block_index import BlockIndex
+from callerid.db.block_index import SIZE_WARN_THRESHOLD, BlockIndex
 from callerid.db.buffer import NumberBuffer
 from callerid.db.registry import Registry
 from callerid.generation.provider_table import ProviderTable
@@ -103,6 +103,12 @@ class AppState:
         blocked = await self.registry.numbers.blocked_numbers()
         self.block_index.rebuild(blocked)
         logger.info("Loaded %d blocked numbers into the in-memory index", len(self.block_index))
+        if len(self.block_index) >= SIZE_WARN_THRESHOLD:
+            logger.warning(
+                "Block index has %d entries (threshold %d); plan the roaring/Bloom migration",
+                len(self.block_index),
+                SIZE_WARN_THRESHOLD,
+            )
 
         self.buffer.start()
         await self.scraper.start()

@@ -3,11 +3,21 @@
 Single-process FastAPI service. It **must** run with one worker: the background checker and the
 in-memory CPU state are per-process.
 
+**Preferred install:** from a checkout on the server, run the idempotent one-shot script:
+
+```bash
+sudo DOMAIN=cidapi.autovoiceintegration.com bash linux_deploy.sh
+```
+
+It installs packages, syncs code, builds the venv, writes the env file, takes a pre-migration
+DB backup, installs systemd/nginx/TLS/backups, waits for health, and prints the migrated row
+counts. The manual steps below are the same operations for a custom setup.
+
 ## Prerequisites
 
-- Debian/Ubuntu VPS, Python 3.10+
+- Debian/Ubuntu VPS, Python 3.11+
 - `python3-venv`, `sqlite3`, `nginx`, `certbot`
-- DNS `cidapi.callengine.org` pointing at the server
+- DNS `cidapi.autovoiceintegration.com` pointing at the server
 - The project copied to `/opt/callerid-api`
 
 ## 1. Provision
@@ -36,10 +46,14 @@ sudo nano /etc/callerid-api.env
 Set at minimum:
 
 ```bash
+CID_API_KEY_REQUIRED=true
+CID_RATE_LIMIT_ENABLED=true
 CID_API_KEYS=$(python3 -c "import secrets; print(secrets.token_urlsafe(32))")
 ```
 
-Keep `CID_HOST=127.0.0.1`. The app is not designed to face the internet directly.
+Clients send `X-API-Key: <key>`. `linux_deploy.sh` defaults auth and rate limiting **on**;
+pass `AUTH_REQUIRED=false` / `RATE_LIMIT_ENABLED=false` only for a trusted internal network.
+Keep `CID_HOST=127.0.0.1`; the app is not designed to face the internet directly.
 
 ```bash
 sudo systemctl restart callerid-api
@@ -51,21 +65,21 @@ sudo systemctl restart callerid-api
 sudo cp deploy/nginx-callerid-api.conf /etc/nginx/sites-available/callerid-api
 sudo ln -s /etc/nginx/sites-available/callerid-api /etc/nginx/sites-enabled/
 sudo nginx -t && sudo systemctl reload nginx
-sudo certbot --nginx -d cidapi.callengine.org
+sudo certbot --nginx -d cidapi.autovoiceintegration.com
 ```
 
 ## 4. Verify
 
 ```bash
-curl https://cidapi.callengine.org/health
+curl https://cidapi.autovoiceintegration.com/health
 # -> OK
 
 curl -H "X-API-Key: <your key>" \
-  "https://cidapi.callengine.org/generate?cid=19138452432"
+  "https://cidapi.autovoiceintegration.com/generate?cid=19138452432"
 # -> an 11-digit number
 
 # Confirms auth is enforced:
-curl -o /dev/null -w '%{http_code}\n' https://cidapi.callengine.org/generate?cid=9138452432
+curl -o /dev/null -w '%{http_code}\n' https://cidapi.autovoiceintegration.com/generate?cid=9138452432
 # -> 401
 ```
 
@@ -151,9 +165,11 @@ sudo -u callerid /opt/callerid-api/venv/bin/python -m callerid.jobs.cdr_sync \
     --source wireless --day 2026-12-08
 ```
 
-The job catches up on startup and retries incomplete days for `CID_CDR_CATCHUP_DAYS` (default
-7). `CID_CDR_RUN_MAX_MINUTES` and `CID_CDR_MAX_PAGES` bound a misbehaving portal. Endpoint paths
-must come from the portal documentation — do not guess. Leave the URL empty to disable the job.
+The job catches up on startup and retries incomplete days for `CID_CDR_CATCHUP_DAYS` (deploy
+template starts at 1; raise it after the first sync is confirmed). Transient failures retry
+`CID_CDR_RETRY_MINUTES` apart, up to `CID_CDR_RETRY_ATTEMPTS`. `CID_CDR_RUN_MAX_MINUTES` and
+`CID_CDR_MAX_PAGES` bound a misbehaving portal. Endpoint paths must come from the portal
+documentation — do not guess. Leave the URL empty to disable the job.
 
 **Cutover note:** the new schema migration renames `number_registry` to
 `number_registry_legacy`. `linux_deploy.sh` stops the service and takes a
@@ -175,6 +191,21 @@ sudo sqlite3 /var/lib/callerid-api/callerid.db \
 Never run old and new code against one DB at the same time. `.env` is a local-development
 convenience only (`CID_LOAD_DOTENV=1`); it is excluded from deployment. Production credentials
 belong in `/etc/callerid-api.env`.
+
+## Production checklist
+
+- [ ] `CID_API_KEY_REQUIRED=true` and a long random `CID_API_KEYS` value.
+- [ ] `CID_HOST=127.0.0.1`; only nginx is public.
+- [ ] `CID_SWITCHPORTAL_USERNAME` / `CID_SWITCHPORTAL_PASSWORD` set; `CID_CDR_CATCHUP_DAYS=1`
+      for the first deploy.
+- [ ] `linux_deploy.sh` completed and `/health` is `OK`.
+- [ ] `systemctl status callerid-api` is active; journal has no migration or CDR errors.
+- [ ] `sqlite3 ... "SELECT * FROM job_runs"` shows the four sources reaching `done`.
+- [ ] `/stats` (with the API key) shows `blocked_index`, buffer counters, and expected counts.
+- [ ] Nightly `backup.sh` cron installed; backups are `600` and a restore has been tested.
+- [ ] Nginx access log is `cid_redacted` (no `?cid=` in logs).
+- [ ] Uptime monitor points at `/health`; storage alert at ~70% disk.
+- [ ] Block-index size is below ~4M; plan the roaring/Bloom migration as it approaches.
 
 ## Tuning notes
 

@@ -389,6 +389,8 @@ defaults. Requests use `direction=outbound`, `block_type` for `wireless`/`dno`/`
   paused, then mark the run `partial`.
 - Hard bounds: `CID_CDR_RUN_MAX_MINUTES` and `CID_CDR_MAX_PAGES` stop a slow or misbehaving
   portal; both mark the run `partial`.
+- Transient failures and `partial` runs retry `CID_CDR_RETRY_MINUTES` apart, up to
+  `CID_CDR_RETRY_ATTEMPTS` times, before waiting for the next daily tick.
 - HTTP: `requests.Session` with a retrying `HTTPAdapter`, timeouts, exponential backoff, and
   honoring `429` `Retry-After`. Call it via `asyncio.to_thread`. Error messages must not include
   the request URL/query string.
@@ -423,7 +425,9 @@ Extend `callerid/settings.py` (keep validation in `__post_init__`):
 | `CID_CDR_MAX_INVALID_RATIO` | `0.5` | mark a page partial above this invalid fraction |
 | `CID_CDR_SYNC_HOUR_UTC` | `7` | daily hour (0–23) |
 | `CID_CDR_SYNC_DEADLINE_MINUTES` | `60` | load-pause retry deadline |
-| `CID_CDR_CATCHUP_DAYS` | `7` | retry/backfill incomplete days |
+| `CID_CDR_CATCHUP_DAYS` | `7` | retry/backfill incomplete days (deploy template starts at 1) |
+| `CID_CDR_RETRY_MINUTES` | `15` | delay between transient-failure retries |
+| `CID_CDR_RETRY_ATTEMPTS` | `3` | retries per scheduled/startup run |
 | `CID_CDR_RUN_MAX_MINUTES` | `180` | hard wall-clock bound per run (0 disables) |
 | `CID_CDR_MAX_PAGES` | `10000` | hard page bound per source |
 | `CID_BLOCK_INDEX` | `set` | index implementation name (future: `roaring`, `bloom`) |

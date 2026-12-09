@@ -75,7 +75,7 @@ class ReportRepository:
 
     async def blocked_count(self) -> int:
         row = await self.db.fetch_one(
-            "SELECT COUNT(*) FROM numbers WHERE (flags & ?) != 0", (BLOCK_MASK,)
+            f"SELECT COUNT(*) FROM numbers WHERE (flags & {BLOCK_MASK}) != 0"
         )
         return row[0] if row else 0
 

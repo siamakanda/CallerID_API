@@ -36,11 +36,16 @@ ProtectSystem=strict
 ProtectHome=true
 ProtectKernelTunables=true
 ProtectKernelModules=true
+ProtectKernelLogs=true
 ProtectControlGroups=true
+ProtectHostname=true
 RestrictSUIDSGID=true
 RestrictNamespaces=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+CapabilityBoundingSet=
 LockPersonality=true
 MemoryDenyWriteExecute=false
+UMask=0077
 # The only writable path the service needs (SQLite database + WAL files).
 ReadWritePaths=/var/lib/callerid-api
 ReadOnlyPaths=/opt/callerid-api
