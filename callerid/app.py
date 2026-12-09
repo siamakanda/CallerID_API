@@ -64,13 +64,22 @@ class AppState:
         self._tasks: list[asyncio.Task] = []
 
         if settings.cdr_sync_configured:
-            use_basic = settings.switchportal_auth == "basic"
+            mode = settings.switchportal_auth
             self.cdr_client = SwitchPortalClient(
                 settings.switchportal_url,
                 settings.cdr_paths,
-                username=settings.switchportal_username if use_basic else "",
-                password=settings.switchportal_password if use_basic else "",
-                token="" if use_basic else settings.switchportal_token,
+                auth_mode=mode,
+                username=(
+                    settings.switchportal_username
+                    if mode in ("session", "basic")
+                    else ""
+                ),
+                password=(
+                    settings.switchportal_password
+                    if mode in ("session", "basic")
+                    else ""
+                ),
+                token=settings.switchportal_token if mode == "token" else "",
                 records_key=settings.switchportal_records_key,
                 direction=settings.switchportal_direction,
             )

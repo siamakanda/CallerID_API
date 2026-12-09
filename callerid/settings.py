@@ -144,14 +144,14 @@ class Settings:
 
     # SBC CDR sync
     switchportal_url: str = ""
-    switchportal_auth: str = "token"
+    switchportal_auth: str = "session"
     switchportal_token: str = ""
     switchportal_username: str = ""
     switchportal_password: str = ""
     switchportal_per_page: int = 50
     switchportal_direction: str = "outbound"
-    switchportal_ani_field: str = ""
-    switchportal_records_key: str = ""
+    switchportal_ani_field: str = "src_number"
+    switchportal_records_key: str = "rows"
     cdr_max_invalid_ratio: float = 0.5
     cdr_path_wireless: str = ""
     cdr_path_dno: str = ""
@@ -200,8 +200,8 @@ class Settings:
             raise ValueError("cdr_max_pages must be at least 1")
         if self.switchportal_per_page < 1:
             raise ValueError("switchportal_per_page must be positive")
-        if self.switchportal_auth not in ("token", "basic"):
-            raise ValueError("switchportal_auth must be 'token' or 'basic'")
+        if self.switchportal_auth not in ("session", "token", "basic"):
+            raise ValueError("switchportal_auth must be 'session', 'token', or 'basic'")
         if not 0.0 <= self.cdr_max_invalid_ratio <= 1.0:
             raise ValueError("cdr_max_invalid_ratio must be between 0 and 1")
 
@@ -216,7 +216,7 @@ class Settings:
 
     @property
     def cdr_auth_configured(self) -> bool:
-        if self.switchportal_auth == "basic":
+        if self.switchportal_auth in ("session", "basic"):
             return bool(self.switchportal_username and self.switchportal_password)
         return bool(self.switchportal_token)
 

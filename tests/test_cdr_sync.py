@@ -62,8 +62,12 @@ async def registry(tmp_path):
 def cdr_settings(make_settings, **overrides):
     base = {
         "switchportal_url": "https://portal.test",
-        "switchportal_token": "test-token",
+        "switchportal_auth": "session",
+        "switchportal_username": "user",
+        "switchportal_password": "pass",
         "switchportal_per_page": 2,
+        "switchportal_ani_field": "",
+        "switchportal_records_key": "",
         "cdr_path_wireless": "/cdr/wireless",
     }
     base.update(overrides)

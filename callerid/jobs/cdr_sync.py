@@ -464,13 +464,18 @@ def main(argv: list[str] | None = None) -> int:
     day = args.day or previous_utc_day()[0]
     dt_from, dt_to = utc_day_window(day)
     per_page = args.per_page or settings.switchportal_per_page
-    use_basic = settings.switchportal_auth == "basic"
+    mode = settings.switchportal_auth
     client = SwitchPortalClient(
         settings.switchportal_url,
         settings.cdr_paths,
-        username=settings.switchportal_username if use_basic else "",
-        password=settings.switchportal_password if use_basic else "",
-        token="" if use_basic else settings.switchportal_token,
+        auth_mode=mode,
+        username=(
+            settings.switchportal_username if mode in ("session", "basic") else ""
+        ),
+        password=(
+            settings.switchportal_password if mode in ("session", "basic") else ""
+        ),
+        token=settings.switchportal_token if mode == "token" else "",
         records_key=settings.switchportal_records_key,
         direction=settings.switchportal_direction,
     )

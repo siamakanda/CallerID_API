@@ -337,12 +337,18 @@ payload, a non-empty page with no valid ANIs, or an invalid ratio above
 `CID_CDR_MAX_INVALID_RATIO` marks the run failed/partial instead of silently importing nothing.
 
 The live portal is `https://switchportal.instacall.digital` with
-`/api/admin/v1/cdrs/search` for all four sources. It requires
-`Authorization: Bearer nvx_adm_...` (`CID_SWITCHPORTAL_TOKEN`); the `__Host-nx_adm` browser
-cookie is a UI session and is **not** the API key. `CID_SWITCHPORTAL_AUTH=token` is the
-default; `basic` remains available as an alternative. Requests use `direction=outbound`,
-`block_type` for `wireless`/`dno`/`youmail`, `dur_min=120` for `priority`, and the portal's
-`YYYY-MM-DDTHH:MM` window (`00:00`–`23:59`).
+`/api/admin/v1/cdrs/search` for all four sources. The default auth is a **session login**:
+`POST /api/admin/v1/session/login` with `{"username", "password"}`; the resulting
+`__Host-nx_adm` cookie authenticates subsequent CDR requests. The login requires a same-origin
+`Origin` header. The API's `401 ... expect Authorization: Bearer nvx_adm_...` message is
+misleading — a logged-in session is accepted. `CID_SWITCHPORTAL_AUTH` is `session` by default;
+`token` (Bearer API key) and `basic` remain available. Credentials come from
+`CID_SWITCHPORTAL_USERNAME`/`PASSWORD` or `PORTAL_USERNAME`/`PORTAL_PASSWORD`.
+
+The response has a top-level `rows` list; the caller ANI is `src_number`, so
+`CID_SWITCHPORTAL_RECORDS_KEY=rows` and `CID_SWITCHPORTAL_ANI_FIELD=src_number` are the
+defaults. Requests use `direction=outbound`, `block_type` for `wireless`/`dno`/`youmail`,
+`dur_min=120` for `priority`, and the portal's `YYYY-MM-DDTHH:MM` window (`00:00`–`23:59`).
 
 ### Sources
 
@@ -356,8 +362,8 @@ default; `basic` remains available as an alternative. Requests use `direction=ou
 - **Do not invent endpoint paths or hostnames.** Base URL and paths come from configuration
   (`CID_SWITCHPORTAL_URL`, `CID_SWITCHPORTAL_TOKEN`) and the SBC API documentation. If a path
   is unknown, stop and ask; do not guess.
-- Token from env/file only; never log it or the query string. Preserve the existing redacted
-  access-log posture.
+- Credentials come from the environment only; never log the password/token or the query
+  string. Preserve the existing redacted access-log posture.
 
 ### Job behavior (`callerid/jobs/cdr_sync.py`)
 
@@ -404,12 +410,14 @@ Extend `callerid/settings.py` (keep validation in `__post_init__`):
 | `CID_BUFFER_MAX` | `100000` | enqueue queue capacity |
 | `CID_BUFFER_BATCH` | `1000` | rows per flush transaction |
 | `CID_SWITCHPORTAL_URL` | *(empty)* | SBC base URL; empty disables sync |
-| `CID_SWITCHPORTAL_AUTH` | `token` | `token` (Bearer API key) or `basic` |
-| `CID_SWITCHPORTAL_USERNAME` / `PORTAL_USERNAME` | *(empty)* | Basic auth user (only for `basic`) |
-| `CID_SWITCHPORTAL_PASSWORD` / `PORTAL_PASSWORD` | *(empty)* | Basic auth password; never log |
-| `CID_SWITCHPORTAL_TOKEN` | *(empty)* | Bearer API key `nvx_adm_...`; never log |
+| `CID_SWITCHPORTAL_AUTH` | `session` | `session` (login), `token` (Bearer), or `basic` |
+| `CID_SWITCHPORTAL_USERNAME` / `PORTAL_USERNAME` | *(empty)* | session/basic username |
+| `CID_SWITCHPORTAL_PASSWORD` / `PORTAL_PASSWORD` | *(empty)* | session/basic password; never log |
+| `CID_SWITCHPORTAL_TOKEN` | *(empty)* | optional Bearer API key; never log |
 | `CID_SWITCHPORTAL_PER_PAGE` | `50` | page size, pinned per run |
 | `CID_SWITCHPORTAL_DIRECTION` | `outbound` | portal `direction` filter |
+| `CID_SWITCHPORTAL_ANI_FIELD` | `src_number` | caller ANI field |
+| `CID_SWITCHPORTAL_RECORDS_KEY` | `rows` | response record list key |
 | `CID_SWITCHPORTAL_ANI_FIELD` | *(empty)* | portal ANI field; set it in production |
 | `CID_SWITCHPORTAL_RECORDS_KEY` | *(empty)* | response envelope key; set it in production |
 | `CID_CDR_MAX_INVALID_RATIO` | `0.5` | mark a page partial above this invalid fraction |
@@ -520,8 +528,9 @@ python -m callerid.jobs.cdr_sync --env-file /etc/callerid-api.env \
 - [x] `requests` SwitchPortal client (Basic auth), resumable CDR sync, daily scheduler,
   startup catch-up, pinned page size, hard run bounds, fail-loud schema checks.
 - [x] Deploy hardening: pre-migration backup, `TimeoutStartSec`, `.env` excluded, rollback doc.
-- [ ] Real portal URL + endpoint paths + ANI field/envelope (`CID_SWITCHPORTAL_*`,
-  `CID_CDR_PATH_*`) and a live sync.
+- [x] Real portal URL/paths, session login, `rows` envelope, `src_number` ANI; limited live
+  imports verified for all four sources (YouMail full, wireless/priority one page).
+- [ ] Full all-source day sync into the production DB.
 - [ ] Load test (`wrk`/`locust`) against the target RPS; document the result.
 - [ ] Deploy the new branch and run the one-time DB migration off-peak.
 

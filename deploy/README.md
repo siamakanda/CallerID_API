@@ -120,16 +120,22 @@ previous UTC day (07:00 by default, `CID_CDR_SYNC_HOUR_UTC`):
 - `priority` → PRIORITY (keeps normal ordering; skips RoboKiller checks)
 
 The portal is `https://switchportal.instacall.digital` and all four sources use
-`/api/admin/v1/cdrs/search`. It requires a Bearer API key:
+`/api/admin/v1/cdrs/search`. The default is a username/password session:
 
 ```
-CID_SWITCHPORTAL_AUTH=token
-CID_SWITCHPORTAL_TOKEN=nvx_adm_...
+CID_SWITCHPORTAL_AUTH=session
+CID_SWITCHPORTAL_USERNAME=...
+CID_SWITCHPORTAL_PASSWORD=...
 ```
 
-The `__Host-nx_adm` browser cookie is **not** the API key. `CID_SWITCHPORTAL_AUTH=basic` with
-`CID_SWITCHPORTAL_USERNAME` / `CID_SWITCHPORTAL_PASSWORD` is available as a fallback. Requests
-send `direction=outbound`, `block_type` (`wireless_ani`/`dno`/`youmail`) or `dur_min=120` for
+(Or use `PORTAL_USERNAME` / `PORTAL_PASSWORD`.) The client logs in at
+`/api/admin/v1/session/login` and reuses the `__Host-nx_adm` cookie, re-authenticating once if a
+request returns 401/403. The API's `Bearer nvx_adm_...` 401 message does not mean a key is
+required. `CID_SWITCHPORTAL_AUTH=token` with `CID_SWITCHPORTAL_TOKEN` remains available.
+
+The response uses a top-level `rows` list and the caller ANI is `src_number`
+(`CID_SWITCHPORTAL_RECORDS_KEY=rows`, `CID_SWITCHPORTAL_ANI_FIELD=src_number`). Requests send
+`direction=outbound`, `block_type` (`wireless_ani`/`dno`/`youmail`) or `dur_min=120` for
 priority, and `dt_from`/`dt_to` in `YYYY-MM-DDTHH:MM` (`00:00`–`23:59`). Progress is recorded in
 `job_runs`, so a crashed run resumes at the next page and a re-run is idempotent. The page size
 is pinned per run, so changing `CID_SWITCHPORTAL_PER_PAGE` cannot shift a resume.
