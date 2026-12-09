@@ -20,6 +20,9 @@ BLOCK_MASK = RK_EXCLUDE | WIRELESS | DNO | YOUMAIL
 #: Priority numbers are excluded from RoboKiller checking.
 PRIORITY_MASK = PRIORITY
 
+#: A row carrying any of these bits must never be sent to the checker.
+NO_CHECK_MASK = PRIORITY | BLOCK_MASK
+
 
 def has(flags: int, bit: int) -> bool:
     return bool(flags & bit)

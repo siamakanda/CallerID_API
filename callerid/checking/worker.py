@@ -21,7 +21,7 @@ from callerid.checking.retry import RetryPolicy
 from callerid.concurrency import wait_or_stop
 from callerid.db.block_index import BlockIndex
 from callerid.db.registry import Registry
-from callerid.flags import ALLOWED, PRIORITY_MASK, RK_EXCLUDE
+from callerid.flags import ALLOWED, NO_CHECK_MASK, RK_EXCLUDE
 from callerid.loadmonitor import LoadMonitor
 from callerid.models import PendingNumber, ScrapeResult
 from callerid.phone import to_number
@@ -152,11 +152,11 @@ class CheckWorker:
                 await self._sleep(self.settings.idle_seconds + 1)
 
     async def _check_and_file(self, rows: list[PendingNumber]) -> None:
-        # A row that gained the Priority bit after being claimed must not be scraped.
+        # A row that gained Priority or a block bit after being claimed must not be scraped.
         flags = await self.registry.numbers.flags_for([row.phone_number for row in rows])
         active: list[PendingNumber] = []
         for row in rows:
-            if flags.get(to_number(row.phone_number), 0) & PRIORITY_MASK:
+            if flags.get(to_number(row.phone_number), 0) & NO_CHECK_MASK:
                 await self.registry.numbers.mark_done(row.phone_number)
             else:
                 active.append(row)

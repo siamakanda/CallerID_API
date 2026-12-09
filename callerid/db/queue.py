@@ -5,10 +5,10 @@ from __future__ import annotations
 import time
 
 from callerid.db.database import Database
-from callerid.flags import PRIORITY_MASK
+from callerid.flags import NO_CHECK_MASK
 from callerid.models import PendingNumber
 from callerid.phone import format_national, to_number
-from callerid.statuses import CHECKING, PENDING
+from callerid.statuses import CHECKING, DONE, PENDING
 
 
 def _key(number: str | int) -> int:
@@ -22,7 +22,8 @@ class QueueRepository:
     async def claim_batch(self, limit: int, now: float | None = None) -> list[PendingNumber]:
         """Atomically move up to ``limit`` due pending rows into ``checking``.
 
-        Priority rows are never claimable: their whole purpose is to skip checking. A single
+        Priority and already-blocked rows are never claimable: there is no reason to spend a
+        RoboKiller request on a number that is already resolved. A single
         ``UPDATE ... RETURNING`` under the write lock makes the transition atomic.
         """
         timestamp = time.time() if now is None else now
@@ -40,7 +41,7 @@ class QueueRepository:
                 )
                 RETURNING number, attempts
                 """,
-                (CHECKING, timestamp, PENDING, PRIORITY_MASK, timestamp, limit),
+                (CHECKING, timestamp, PENDING, NO_CHECK_MASK, timestamp, limit),
             ) as cursor:
                 rows = await cursor.fetchall()
             await self.db.conn.commit()
@@ -53,23 +54,45 @@ class QueueRepository:
         ]
 
     async def defer(self, number: str | int, error: str, attempts: int, next_at: float) -> None:
-        """Return a row to ``pending`` with a later due time."""
+        """Return a row to ``pending`` with a later due time.
+
+        If the row gained a no-check bit (Priority or a block verdict) while it was being
+        scraped, it is resolved to ``done`` instead. Returning it to ``pending`` would strand
+        it, because ``claim_batch`` will never pick it up again.
+        """
         await self.db.execute(
             """
             UPDATE numbers
-            SET state = ?, attempts = ?, next_attempt_at = ?, last_error = ?, updated_at = ?
+            SET state = CASE WHEN (flags & ?) != 0 THEN ? ELSE ? END,
+                attempts = ?,
+                next_attempt_at = CASE WHEN (flags & ?) != 0 THEN 0 ELSE ? END,
+                last_error = ?, updated_at = ?
             WHERE number = ?
             """,
-            (PENDING, attempts, next_at, error, time.time(), _key(number)),
+            (
+                NO_CHECK_MASK,
+                DONE,
+                PENDING,
+                attempts,
+                NO_CHECK_MASK,
+                next_at,
+                error,
+                time.time(),
+                _key(number),
+            ),
         )
 
     async def recover_stale(self, cutoff: float) -> int:
-        """Requeue rows left in ``checking`` before ``cutoff`` (crash or task death)."""
+        """Requeue rows left in ``checking`` before ``cutoff`` (crash or task death).
+
+        Rows that are now blocked or Priority are resolved to ``done`` rather than queued.
+        """
         return await self.db.execute(
             """
             UPDATE numbers
-            SET state = ?, updated_at = ?
+            SET state = CASE WHEN (flags & ?) != 0 THEN ? ELSE ? END,
+                updated_at = ?
             WHERE state = ? AND updated_at < ?
             """,
-            (PENDING, time.time(), CHECKING, cutoff),
+            (NO_CHECK_MASK, DONE, PENDING, time.time(), CHECKING, cutoff),
         )

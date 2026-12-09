@@ -221,6 +221,61 @@ async def test_priority_rows_are_never_claimed(registry):
     assert {row.phone_number for row in claimed} == {OTHER}
 
 
+async def test_blocked_rows_are_never_claimed(registry):
+    await registry.numbers.enqueue_if_new(NUMBER, now=0)
+    await registry.numbers.enqueue_if_new(OTHER, now=0)
+    await registry.numbers.add_flags_many([NUMBER], WIRELESS)
+
+    claimed = await registry.queue.claim_batch(limit=10, now=1)
+    assert {row.phone_number for row in claimed} == {OTHER}
+
+
+async def test_defer_resolves_priority_to_done(registry):
+    await registry.numbers.enqueue_if_new(NUMBER, now=0)
+    await registry.queue.claim_batch(limit=10, now=1)
+    await registry.numbers.add_flags_many([NUMBER], PRIORITY)
+
+    await registry.queue.defer(NUMBER, "timeout", attempts=1, next_at=0)
+
+    assert await registry.numbers.get_state(NUMBER) == DONE
+    assert await registry.queue.claim_batch(limit=10, now=2) == []
+
+
+async def test_defer_resolves_blocked_to_done(registry):
+    await registry.numbers.enqueue_if_new(NUMBER, now=0)
+    await registry.queue.claim_batch(limit=10, now=1)
+    await registry.numbers.add_flags_many([NUMBER], WIRELESS)
+
+    await registry.queue.defer(NUMBER, "timeout", attempts=1, next_at=0)
+
+    assert await registry.numbers.get_state(NUMBER) == DONE
+
+
+async def test_recover_stale_resolves_priority_to_done(registry):
+    await registry.numbers.enqueue_if_new(NUMBER, now=0)
+    await registry.queue.claim_batch(limit=10, now=0)
+    await registry.numbers.add_flags_many([NUMBER], PRIORITY)
+
+    assert await registry.queue.recover_stale(cutoff=float("inf")) == 1
+    assert await registry.numbers.get_state(NUMBER) == DONE
+
+
+async def test_requeue_stale_failed_resolves_priority_to_done(registry):
+    await registry.numbers.enqueue_if_new(NUMBER, now=0)
+    await registry.numbers.add_flags_many([NUMBER], PRIORITY)
+    await registry.numbers.mark_failed(NUMBER, "Timeout", attempts=5)
+    await registry.db.execute(
+        "UPDATE numbers SET updated_at = ? WHERE number = ?", (100, NUMBER_INT)
+    )
+
+    assert await registry.numbers.requeue_stale_failed(cutoff=200, now=1000) == 1
+    row = await registry.db.fetch_one(
+        "SELECT state, next_attempt_at FROM numbers WHERE number = ?", (NUMBER_INT,)
+    )
+    assert row["state"] == DONE
+    assert row["next_attempt_at"] == 0
+
+
 async def test_recover_stale_claims(registry):
     await registry.numbers.enqueue_if_new(NUMBER, now=0)
     await registry.queue.claim_batch(limit=10, now=0)

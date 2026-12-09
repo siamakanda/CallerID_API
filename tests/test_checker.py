@@ -11,7 +11,7 @@ from callerid.checking.maintenance import Maintenance
 from callerid.checking.retry import RetryPolicy
 from callerid.checking.worker import BatchProcessor, CheckWorker
 from callerid.db.registry import Registry
-from callerid.flags import PRIORITY
+from callerid.flags import PRIORITY, WIRELESS
 from callerid.models import ScrapeResult
 from callerid.statuses import CHECKING, DONE, FAILED, PENDING
 
@@ -248,6 +248,19 @@ async def test_priority_gained_after_claim_is_not_scraped(registry, settings):
     await registry.numbers.enqueue_if_new(NUMBER, now=0)
     rows = await claim(registry)
     await registry.numbers.add_flags_many([NUMBER], PRIORITY)
+
+    checker = StubChecker()
+    worker = CheckWorker(registry, checker, FakeLoad(), settings)
+    await worker._check_and_file(rows)
+
+    assert checker.calls == []
+    assert await registry.numbers.get_state(NUMBER) == DONE
+
+
+async def test_blocked_after_claim_is_not_scraped(registry, settings):
+    await registry.numbers.enqueue_if_new(NUMBER, now=0)
+    rows = await claim(registry)
+    await registry.numbers.add_flags_many([NUMBER], WIRELESS)
 
     checker = StubChecker()
     worker = CheckWorker(registry, checker, FakeLoad(), settings)

@@ -6,7 +6,7 @@ import time
 from collections.abc import Iterable
 
 from callerid.db.database import Database
-from callerid.flags import BLOCK_MASK, is_allowed, is_blocked
+from callerid.flags import BLOCK_MASK, NO_CHECK_MASK, is_allowed, is_blocked
 from callerid.models import ScrapeResult
 from callerid.phone import to_number
 from callerid.statuses import DONE, FAILED, PENDING
@@ -174,15 +174,31 @@ class NumberRepository:
         )
 
     async def requeue_stale_failed(self, cutoff: float, now: float | None = None) -> int:
-        """Return ``failed`` rows last updated before ``cutoff`` to ``pending`` (fresh budget)."""
+        """Return stale ``failed`` rows to ``pending`` (fresh budget).
+
+        Rows that gained Priority or a block bit are resolved to ``done`` instead; checking
+        them would either be pointless (blocked) or forbidden (Priority).
+        """
         timestamp = time.time() if now is None else now
         return await self.db.execute(
             """
             UPDATE numbers
-            SET state = ?, attempts = 0, next_attempt_at = ?, last_error = NULL, updated_at = ?
+            SET state = CASE WHEN (flags & ?) != 0 THEN ? ELSE ? END,
+                attempts = 0,
+                next_attempt_at = CASE WHEN (flags & ?) != 0 THEN 0 ELSE ? END,
+                last_error = NULL, updated_at = ?
             WHERE state = ? AND updated_at < ?
             """,
-            (PENDING, timestamp, timestamp, FAILED, cutoff),
+            (
+                NO_CHECK_MASK,
+                DONE,
+                PENDING,
+                NO_CHECK_MASK,
+                timestamp,
+                timestamp,
+                FAILED,
+                cutoff,
+            ),
         )
 
     async def requeue_failed(self, number: str | int) -> bool:
