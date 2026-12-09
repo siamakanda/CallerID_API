@@ -18,7 +18,7 @@ import asyncio
 import logging
 import time
 from dataclasses import dataclass
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from datetime import time as dtime
 from typing import Any, Protocol
 
@@ -58,6 +58,9 @@ class _NeverPaused:
     def should_pause(self) -> bool:
         return False
 
+    def should_pause_cpu(self) -> bool:
+        return False
+
 
 @dataclass(frozen=True)
 class Source:
@@ -73,15 +76,30 @@ SOURCES = (
 )
 
 
+def utc_day_window(day: str) -> tuple[str, str]:
+    """Return the half-open ISO-8601 window for a ``YYYY-MM-DD`` UTC day."""
+    start = datetime.combine(date.fromisoformat(day), dtime.min, tzinfo=UTC)
+    end = start + timedelta(days=1)
+    return start.strftime(API_TIME_FORMAT), end.strftime(API_TIME_FORMAT)
+
+
 def previous_utc_day(now: datetime | None = None) -> tuple[str, str, str]:
     """Return ``(day, dt_from, dt_to)`` for the previous full UTC day."""
     current = now or datetime.now(UTC)
     if current.tzinfo is None:
         current = current.replace(tzinfo=UTC)
-    day = (current.astimezone(UTC) - timedelta(days=1)).date()
-    start = datetime.combine(day, dtime.min, tzinfo=UTC)
-    end = start + timedelta(days=1)
-    return day.isoformat(), start.strftime(API_TIME_FORMAT), end.strftime(API_TIME_FORMAT)
+    day = (current.astimezone(UTC) - timedelta(days=1)).date().isoformat()
+    dt_from, dt_to = utc_day_window(day)
+    return day, dt_from, dt_to
+
+
+def next_run_at(now: datetime, hour_utc: int) -> datetime:
+    """The next occurrence of ``hour_utc`` at or after ``now`` (UTC)."""
+    current = now.astimezone(UTC)
+    target = current.replace(hour=hour_utc, minute=0, second=0, microsecond=0)
+    if target <= current:
+        target += timedelta(days=1)
+    return target
 
 
 def normalize_records(records: list[dict[str, Any]]) -> tuple[list[int], int]:
@@ -121,31 +139,98 @@ class CdrSyncJob:
         self.clock = lambda: datetime.now(UTC)
         self.monotonic = time.monotonic
 
+    def _deadlines(self, deadline_minutes: int | None) -> tuple[float, float]:
+        minutes = (
+            self.settings.cdr_sync_deadline_minutes
+            if deadline_minutes is None
+            else deadline_minutes
+        )
+        now = self.monotonic()
+        load_deadline = now + minutes * 60
+        if self.settings.cdr_run_max_minutes <= 0:
+            run_deadline = float("inf")
+        else:
+            run_deadline = now + self.settings.cdr_run_max_minutes * 60
+        return load_deadline, run_deadline
+
     async def run(
         self,
         now: datetime | None = None,
         deadline_minutes: int | None = None,
     ) -> dict[str, str]:
+        """Run one day on demand (re-runs a completed day)."""
         if not self.settings.cdr_sync_configured:
             logger.warning("CDR sync is not configured (missing URL/auth/paths)")
             return {}
 
         async with self._lock:
             day, dt_from, dt_to = previous_utc_day(now or self.clock())
-            minutes = (
-                self.settings.cdr_sync_deadline_minutes
-                if deadline_minutes is None
-                else deadline_minutes
-            )
-            deadline = self.monotonic() + minutes * 60
+            load_deadline, run_deadline = self._deadlines(deadline_minutes)
 
             results: dict[str, str] = {}
             for source in SOURCES:
                 results[source.name] = await self._run_source(
-                    source, day, dt_from, dt_to, deadline
+                    source,
+                    day,
+                    dt_from,
+                    dt_to,
+                    load_deadline,
+                    run_deadline,
+                    force=True,
                 )
             logger.info("CDR sync for %s: %s", day, results)
             return results
+
+    async def run_due(
+        self,
+        now: datetime | None = None,
+        deadline_minutes: int | None = None,
+    ) -> dict[str, dict[str, str]]:
+        """Run the previous day plus any incomplete/missing days in the catch-up window."""
+        if not self.settings.cdr_sync_configured:
+            logger.warning("CDR sync is not configured (missing URL/auth/paths)")
+            return {}
+
+        async with self._lock:
+            days = await self._days_due(now or self.clock())
+            load_deadline, run_deadline = self._deadlines(deadline_minutes)
+            results: dict[str, dict[str, str]] = {}
+            for day in days:
+                dt_from, dt_to = utc_day_window(day)
+                results[day] = {}
+                for source in SOURCES:
+                    results[day][source.name] = await self._run_source(
+                        source,
+                        day,
+                        dt_from,
+                        dt_to,
+                        load_deadline,
+                        run_deadline,
+                        force=False,
+                    )
+            logger.info("CDR catch-up run: %s", results)
+            return results
+
+    async def _days_due(self, now: datetime) -> list[str]:
+        """Previous day plus incomplete/missing days inside ``CID_CDR_CATCHUP_DAYS``."""
+        current = now.replace(tzinfo=UTC) if now.tzinfo is None else now.astimezone(UTC)
+        today = current.date()
+        days = {(today - timedelta(days=1)).isoformat()}
+
+        since = (today - timedelta(days=self.settings.cdr_catchup_days + 1)).isoformat()
+        for day in await self.registry.jobs.incomplete_days(JOB_NAME, since):
+            days.add(day)
+
+        configured = [s.name for s in SOURCES if self.settings.cdr_paths.get(s.name)]
+        for offset in range(2, self.settings.cdr_catchup_days + 2):
+            day = (today - timedelta(days=offset)).isoformat()
+            if day in days:
+                continue
+            done = await self.registry.jobs.done_sources(JOB_NAME, day)
+            if any(source not in done for source in configured):
+                days.add(day)
+
+        return sorted(days)
 
     async def _run_source(
         self,
@@ -153,10 +238,23 @@ class CdrSyncJob:
         day: str,
         dt_from: str,
         dt_to: str,
-        deadline: float,
+        load_deadline: float,
+        run_deadline: float,
+        *,
+        force: bool,
     ) -> str:
         if not self.settings.cdr_paths.get(source.name):
             return "skipped"
+
+        existing = await self.registry.jobs.get(JOB_NAME, day, source.name)
+        if existing is not None and existing["status"] == DONE and not force:
+            return "skipped"
+
+        if self.monotonic() >= run_deadline:
+            await self.registry.jobs.finish(
+                JOB_NAME, day, source.name, PARTIAL, "run deadline reached"
+            )
+            return "partial"
 
         start = await self.registry.jobs.start(
             JOB_NAME, day, source.name, self.settings.switchportal_per_page
@@ -166,7 +264,19 @@ class CdrSyncJob:
 
         try:
             while True:
-                if not await self._wait_for_capacity(deadline):
+                if self.monotonic() >= run_deadline:
+                    await self.registry.jobs.finish(
+                        JOB_NAME, day, source.name, PARTIAL, "run deadline reached"
+                    )
+                    return "partial"
+
+                if page > self.settings.cdr_max_pages:
+                    await self.registry.jobs.finish(
+                        JOB_NAME, day, source.name, PARTIAL, "max pages reached"
+                    )
+                    return "partial"
+
+                if not await self._wait_for_capacity(load_deadline, run_deadline):
                     await self.registry.jobs.finish(
                         JOB_NAME, day, source.name, PARTIAL, "load deadline reached"
                     )
@@ -182,7 +292,7 @@ class CdrSyncJob:
                     await self.registry.jobs.finish(JOB_NAME, day, source.name, DONE)
                     return "done"
 
-                numbers, skipped = normalize_records(records)
+                numbers, invalid = normalize_records(records)
                 if numbers:
                     await self.registry.numbers.upsert_flags_many(numbers, source.flag)
                     if source.flag & BLOCK_MASK and self.block_index is not None:
@@ -192,24 +302,37 @@ class CdrSyncJob:
                     JOB_NAME, day, source.name, page, RUNNING
                 )
                 logger.info(
-                    "CDR %s page %d: %d numbers (%d skipped)",
+                    "CDR %s %s page %d: %d numbers (%d invalid)",
                     source.name,
+                    day,
                     page,
                     len(numbers),
-                    skipped,
+                    invalid,
                 )
                 page += 1
         except asyncio.CancelledError:
             raise
         except Exception as exc:
-            logger.exception("CDR sync failed for %s", source.name)
+            logger.exception("CDR sync failed for %s on %s", source.name, day)
             await self.registry.jobs.finish(JOB_NAME, day, source.name, FAILED, str(exc))
             return "failed"
 
-    async def _wait_for_capacity(self, deadline: float) -> bool:
-        """Wait out high load until the deadline; False means give up for this run."""
-        while self.load.should_pause():
-            if self.monotonic() >= deadline:
+    def _cpu_paused(self) -> bool:
+        check = getattr(self.load, "should_pause_cpu", None)
+        if check is not None:
+            return check()
+        # Backwards-compatible fallback for simple test doubles.
+        return self.load.should_pause()
+
+    async def _wait_for_capacity(self, load_deadline: float, run_deadline: float) -> bool:
+        """Wait out high CPU until a deadline; False means give up for this run.
+
+        Only CPU pauses gate the sync. The in-process in-flight request guard is for the
+        checker, not the CDR job — otherwise a busy API would starve the sync forever.
+        """
+        while self._cpu_paused():
+            now = self.monotonic()
+            if now >= run_deadline or now >= load_deadline:
                 return False
             await self.sleep(LOAD_RETRY_SECONDS)
         return True
@@ -219,22 +342,22 @@ class CdrSyncJob:
             logger.info("CDR sync scheduler idle (not configured)")
             return
 
+        # Catch up immediately on startup: a restart after the scheduled hour must not
+        # lose the previous day.
+        await self._run_safely()
+
         while True:
             now = self.clock().astimezone(UTC)
-            target = now.replace(
-                hour=self.settings.cdr_sync_hour_utc,
-                minute=0,
-                second=0,
-                microsecond=0,
-            )
-            if target <= now:
-                target += timedelta(days=1)
+            target = next_run_at(now, self.settings.cdr_sync_hour_utc)
             delay = max((target - now).total_seconds(), 0.0)
             logger.info("Next CDR sync at %s", target.isoformat())
             await self.sleep(delay)
-            try:
-                await self.run()
-            except asyncio.CancelledError:
-                raise
-            except Exception:
-                logger.exception("CDR sync run failed; retrying tomorrow")
+            await self._run_safely()
+
+    async def _run_safely(self) -> None:
+        try:
+            await self.run_due()
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception("CDR sync run failed; will retry on the next tick")

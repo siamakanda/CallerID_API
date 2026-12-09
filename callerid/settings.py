@@ -138,6 +138,9 @@ class Settings:
     cdr_path_priority: str = ""
     cdr_sync_hour_utc: int = 7
     cdr_sync_deadline_minutes: int = 60
+    cdr_catchup_days: int = 7
+    cdr_run_max_minutes: int = 180
+    cdr_max_pages: int = 10_000
 
     def __post_init__(self) -> None:
         if not self.cpu_low < self.cpu_high:
@@ -168,6 +171,12 @@ class Settings:
             raise ValueError("cdr_sync_hour_utc must be between 0 and 23")
         if self.cdr_sync_deadline_minutes < 0:
             raise ValueError("cdr_sync_deadline_minutes must not be negative")
+        if self.cdr_catchup_days < 0:
+            raise ValueError("cdr_catchup_days must not be negative")
+        if self.cdr_run_max_minutes < 0:
+            raise ValueError("cdr_run_max_minutes must not be negative")
+        if self.cdr_max_pages < 1:
+            raise ValueError("cdr_max_pages must be at least 1")
         if self.switchportal_per_page < 1:
             raise ValueError("switchportal_per_page must be positive")
 
@@ -239,4 +248,7 @@ def load_settings() -> Settings:
         cdr_path_priority=_env_str("CID_CDR_PATH_PRIORITY", ""),
         cdr_sync_hour_utc=_env_int("CID_CDR_SYNC_HOUR_UTC", 7),
         cdr_sync_deadline_minutes=_env_int("CID_CDR_SYNC_DEADLINE_MINUTES", 60),
+        cdr_catchup_days=_env_int("CID_CDR_CATCHUP_DAYS", 7),
+        cdr_run_max_minutes=_env_int("CID_CDR_RUN_MAX_MINUTES", 180),
+        cdr_max_pages=_env_int("CID_CDR_MAX_PAGES", 10_000),
     )

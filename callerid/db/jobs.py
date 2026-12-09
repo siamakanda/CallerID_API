@@ -31,6 +31,25 @@ class JobRepository:
             (job, day, source),
         )
 
+    async def incomplete_days(self, job: str, since_day: str) -> list[str]:
+        """Days in the catch-up window that still have a non-done source."""
+        rows = await self.db.fetch_all(
+            """
+            SELECT DISTINCT day FROM job_runs
+            WHERE job = ? AND day >= ? AND status != ?
+            ORDER BY day
+            """,
+            (job, since_day, DONE),
+        )
+        return [row["day"] for row in rows]
+
+    async def done_sources(self, job: str, day: str) -> set[str]:
+        rows = await self.db.fetch_all(
+            "SELECT source FROM job_runs WHERE job = ? AND day = ? AND status = ?",
+            (job, day, DONE),
+        )
+        return {row["source"] for row in rows}
+
     async def start(self, job: str, day: str, source: str, per_page: int) -> JobStart:
         """Mark a run as started and return its resume point.
 

@@ -9,7 +9,12 @@ import pytest
 from callerid.db.jobs import FAILED, PARTIAL
 from callerid.db.registry import Registry
 from callerid.flags import BLOCK_MASK, PRIORITY, WIRELESS
-from callerid.jobs.cdr_sync import CdrSyncJob, normalize_records, previous_utc_day
+from callerid.jobs.cdr_sync import (
+    CdrSyncJob,
+    next_run_at,
+    normalize_records,
+    previous_utc_day,
+)
 from callerid.statuses import DONE
 
 FIXED = datetime(2026, 12, 9, 6, 30, tzinfo=UTC)
@@ -32,10 +37,14 @@ class FakeClient:
 
 
 class FakeLoad:
-    def __init__(self, paused: bool = False) -> None:
+    def __init__(self, paused: bool = False, in_flight: bool = False) -> None:
         self.paused = paused
+        self.in_flight = in_flight
 
     def should_pause(self) -> bool:
+        return self.paused or self.in_flight
+
+    def should_pause_cpu(self) -> bool:
         return self.paused
 
 
@@ -190,6 +199,79 @@ async def test_client_failure_marks_the_run_failed(registry, make_settings):
 async def test_unconfigured_job_returns_empty(registry, make_settings):
     job = CdrSyncJob(registry, FakeClient(), make_settings(), FakeLoad())
     assert await job.run() == {}
+
+
+async def test_in_flight_requests_do_not_block_cdr(registry, make_settings):
+    # CPU load is fine; the API being busy must not starve the sync.
+    settings = cdr_settings(make_settings)
+    client = FakeClient({"wireless": {1: [{"ani": "9138452432"}], 2: []}})
+    job = CdrSyncJob(registry, client, settings, FakeLoad(in_flight=True))
+
+    results = await job.run(now=FIXED)
+
+    assert results["wireless"] == "done"
+    assert client.calls
+
+
+async def test_run_due_catches_up_an_incomplete_day(registry, make_settings):
+    settings = cdr_settings(make_settings, cdr_catchup_days=1)
+    await registry.jobs.start("cdr_sync", "2026-12-07", "wireless", 2)
+    await registry.jobs.set_page("cdr_sync", "2026-12-07", "wireless", 1, PARTIAL)
+
+    client = FakeClient({"wireless": {1: [{"ani": "9138452432"}], 2: []}})
+    job = CdrSyncJob(registry, client, settings, FakeLoad())
+
+    results = await job.run_due(now=FIXED)
+
+    assert results["2026-12-07"]["wireless"] == "done"
+    assert results["2026-12-08"]["wireless"] == "done"
+    windows = {(call[1], call[2]) for call in client.calls}
+    assert ("2026-12-07T00:00:00Z", "2026-12-08T00:00:00Z") in windows
+    assert ("2026-12-08T00:00:00Z", "2026-12-09T00:00:00Z") in windows
+
+
+async def test_run_due_skips_a_completed_day(registry, make_settings):
+    settings = cdr_settings(make_settings, cdr_catchup_days=0)
+    await registry.jobs.start("cdr_sync", "2026-12-08", "wireless", 2)
+    await registry.jobs.finish("cdr_sync", "2026-12-08", "wireless", "done")
+
+    client = FakeClient({"wireless": {1: [{"ani": "9138452432"}], 2: []}})
+    job = CdrSyncJob(registry, client, settings, FakeLoad())
+
+    results = await job.run_due(now=FIXED)
+
+    assert results["2026-12-08"]["wireless"] == "skipped"
+    assert client.calls == []
+
+
+async def test_max_pages_bounds_a_misbehaving_portal(registry, make_settings):
+    settings = cdr_settings(make_settings, cdr_max_pages=2)
+    # A portal that ignores `page` and never returns an empty page.
+    client = FakeClient(
+        {
+            "wireless": {
+                1: [{"ani": "9138452432"}],
+                2: [{"ani": "9138452433"}],
+                3: [{"ani": "9138452434"}],
+                4: [{"ani": "9138452435"}],
+            }
+        }
+    )
+    job = CdrSyncJob(registry, client, settings, FakeLoad())
+
+    results = await job.run(now=FIXED)
+
+    assert results["wireless"] == "partial"
+    assert [call[3] for call in client.calls] == [1, 2]
+    run = await registry.jobs.get("cdr_sync", "2026-12-08", "wireless")
+    assert run["status"] == PARTIAL
+    assert "max pages" in run["error"]
+
+
+def test_next_run_at():
+    assert next_run_at(FIXED, 7).isoformat() == "2026-12-09T07:00:00+00:00"
+    after = datetime(2026, 12, 9, 7, 30, tzinfo=UTC)
+    assert next_run_at(after, 7).isoformat() == "2026-12-10T07:00:00+00:00"
 
 
 def test_block_mask_covers_all_cdr_block_sources():
