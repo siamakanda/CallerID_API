@@ -180,7 +180,7 @@ systemctl restart "${SERVICE_NAME}.service"
 
 log "Waiting for the service to become healthy"
 HEALTHY=0
-for _ in $(seq 1 60); do
+for _ in $(seq 1 180); do
     if curl -fsS "http://127.0.0.1:${APP_PORT}/health" >/dev/null 2>&1; then
         HEALTHY=1
         echo "    health OK"
