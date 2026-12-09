@@ -62,8 +62,7 @@ async def registry(tmp_path):
 def cdr_settings(make_settings, **overrides):
     base = {
         "switchportal_url": "https://portal.test",
-        "switchportal_username": "user",
-        "switchportal_password": "pass",
+        "switchportal_token": "test-token",
         "switchportal_per_page": 2,
         "cdr_path_wireless": "/cdr/wireless",
     }
@@ -74,8 +73,8 @@ def cdr_settings(make_settings, **overrides):
 def test_previous_utc_day_window():
     day, dt_from, dt_to = previous_utc_day(FIXED)
     assert day == "2026-12-08"
-    assert dt_from == "2026-12-08T00:00:00Z"
-    assert dt_to == "2026-12-09T00:00:00Z"
+    assert dt_from == "2026-12-08T00:00"
+    assert dt_to == "2026-12-08T23:59"
 
 
 def test_normalize_records_accepts_common_fields_and_counts_invalid():
@@ -112,8 +111,8 @@ async def test_paginates_flags_and_marks_the_run_done(registry, make_settings):
 
     assert results == {"wireless": "done", "dno": "skipped", "youmail": "skipped", "priority": "skipped"}
     assert [call[3] for call in client.calls] == [1, 2, 3]
-    assert client.calls[0][1] == "2026-12-08T00:00:00Z"
-    assert client.calls[0][2] == "2026-12-09T00:00:00Z"
+    assert client.calls[0][1] == "2026-12-08T00:00"
+    assert client.calls[0][2] == "2026-12-08T23:59"
 
     for number in ("9138452432", "2015550100", "2025550177"):
         assert (await registry.numbers.get_flags(number)) & WIRELESS
@@ -274,8 +273,8 @@ async def test_run_due_catches_up_an_incomplete_day(registry, make_settings):
     assert results["2026-12-07"]["wireless"] == "done"
     assert results["2026-12-08"]["wireless"] == "done"
     windows = {(call[1], call[2]) for call in client.calls}
-    assert ("2026-12-07T00:00:00Z", "2026-12-08T00:00:00Z") in windows
-    assert ("2026-12-08T00:00:00Z", "2026-12-09T00:00:00Z") in windows
+    assert ("2026-12-07T00:00", "2026-12-07T23:59") in windows
+    assert ("2026-12-08T00:00", "2026-12-08T23:59") in windows
 
 
 async def test_run_due_skips_a_completed_day(registry, make_settings):

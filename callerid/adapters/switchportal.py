@@ -23,6 +23,11 @@ from urllib3.util.retry import Retry
 logger = logging.getLogger(__name__)
 
 PRIORITY_DURATION_MIN = 120
+BLOCK_TYPES = {
+    "wireless": "wireless_ani",
+    "dno": "dno",
+    "youmail": "youmail",
+}
 _RECORD_KEYS = ("data", "results", "rows", "items", "records")
 
 
@@ -101,11 +106,13 @@ class SwitchPortalClient:
         timeout: float = 30.0,
         session: requests.Session | None = None,
         records_key: str = "",
+        direction: str = "outbound",
     ) -> None:
         self._base_url = base_url
         self._paths = {name: path for name, path in paths.items() if path}
         self._timeout = timeout
         self._records_key = records_key
+        self._direction = direction
         self._auth: HTTPBasicAuth | None = None
         self._headers: dict[str, str] = {"Accept": "application/json"}
 
@@ -137,11 +144,15 @@ class SwitchPortalClient:
             raise KeyError(f"No CDR path configured for source {source!r}")
 
         params: dict[str, Any] = {
+            "direction": self._direction,
             "dt_from": dt_from,
             "dt_to": dt_to,
             "page": page,
             "per_page": per_page,
         }
+        block_type = BLOCK_TYPES.get(source)
+        if block_type:
+            params["block_type"] = block_type
         if source == "priority":
             params["dur_min"] = PRIORITY_DURATION_MIN
 
@@ -157,7 +168,10 @@ class SwitchPortalClient:
             response.raise_for_status()
         except requests.HTTPError as exc:
             status = exc.response.status_code if exc.response is not None else "unknown"
-            raise PortalError(f"portal returned HTTP {status}") from None
+            hint = ""
+            if status in (401, 403):
+                hint = "; check CID_SWITCHPORTAL_TOKEN (Bearer nvx_adm_... API key)"
+            raise PortalError(f"portal returned HTTP {status}{hint}") from None
         return _records(response.json(), self._records_key)
 
     def close(self) -> None:

@@ -335,7 +335,14 @@ envelope. `CID_SWITCHPORTAL_RECORDS_KEY` pins the envelope and
 `CID_SWITCHPORTAL_ANI_FIELD` pins the ANI field once documented. An unrecognized non-empty
 payload, a non-empty page with no valid ANIs, or an invalid ratio above
 `CID_CDR_MAX_INVALID_RATIO` marks the run failed/partial instead of silently importing nothing.
-Credentials are HTTP Basic (`PORTAL_USERNAME`/`PORTAL_PASSWORD`), with an optional bearer token.
+
+The live portal is `https://switchportal.instacall.digital` with
+`/api/admin/v1/cdrs/search` for all four sources. It requires
+`Authorization: Bearer nvx_adm_...` (`CID_SWITCHPORTAL_TOKEN`); the `__Host-nx_adm` browser
+cookie is a UI session and is **not** the API key. `CID_SWITCHPORTAL_AUTH=token` is the
+default; `basic` remains available as an alternative. Requests use `direction=outbound`,
+`block_type` for `wireless`/`dno`/`youmail`, `dur_min=120` for `priority`, and the portal's
+`YYYY-MM-DDTHH:MM` window (`00:00`–`23:59`).
 
 ### Sources
 
@@ -396,11 +403,13 @@ Extend `callerid/settings.py` (keep validation in `__post_init__`):
 | `CID_CPU_SAMPLE_SECONDS` | `1` | sample cadence |
 | `CID_BUFFER_MAX` | `100000` | enqueue queue capacity |
 | `CID_BUFFER_BATCH` | `1000` | rows per flush transaction |
-| `CID_SWITCHPORTAL_URL` | *(required for sync)* | SBC base URL |
-| `CID_SWITCHPORTAL_USERNAME` / `PORTAL_USERNAME` | *(required for sync)* | Basic auth user |
-| `CID_SWITCHPORTAL_PASSWORD` / `PORTAL_PASSWORD` | *(required for sync)* | Basic auth password; never log |
-| `CID_SWITCHPORTAL_TOKEN` | *(empty)* | optional bearer token instead of Basic |
-| `CID_SWITCHPORTAL_PER_PAGE` | `1000` | page size, pinned per run |
+| `CID_SWITCHPORTAL_URL` | *(empty)* | SBC base URL; empty disables sync |
+| `CID_SWITCHPORTAL_AUTH` | `token` | `token` (Bearer API key) or `basic` |
+| `CID_SWITCHPORTAL_USERNAME` / `PORTAL_USERNAME` | *(empty)* | Basic auth user (only for `basic`) |
+| `CID_SWITCHPORTAL_PASSWORD` / `PORTAL_PASSWORD` | *(empty)* | Basic auth password; never log |
+| `CID_SWITCHPORTAL_TOKEN` | *(empty)* | Bearer API key `nvx_adm_...`; never log |
+| `CID_SWITCHPORTAL_PER_PAGE` | `50` | page size, pinned per run |
+| `CID_SWITCHPORTAL_DIRECTION` | `outbound` | portal `direction` filter |
 | `CID_SWITCHPORTAL_ANI_FIELD` | *(empty)* | portal ANI field; set it in production |
 | `CID_SWITCHPORTAL_RECORDS_KEY` | *(empty)* | response envelope key; set it in production |
 | `CID_CDR_MAX_INVALID_RATIO` | `0.5` | mark a page partial above this invalid fraction |
@@ -498,7 +507,8 @@ python -m callerid.app            # dev server, single worker
 sqlite3 DB '.backup /var/backups/callerid-api/pre-migration.db'
 
 # verify the live portal shape without writing
-python -m callerid.jobs.cdr_sync --source wireless --day YYYY-MM-DD
+python -m callerid.jobs.cdr_sync --env-file /etc/callerid-api.env \
+    --source wireless --day YYYY-MM-DD
 ```
 
 ## 15. Implementation status (smartAPI)

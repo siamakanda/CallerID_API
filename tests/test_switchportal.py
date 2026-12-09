@@ -48,19 +48,31 @@ def test_fetch_page_joins_url_and_sends_json_params():
         session=session,
     )
 
-    records = client.fetch_page("wireless", "2026-12-08T00:00:00Z", "2026-12-09T00:00:00Z", 1, 500)
+    records = client.fetch_page("wireless", "2026-12-08T00:00", "2026-12-08T23:59", 1, 500)
 
     assert records == [{"ani": "9138452432"}]
     url, kwargs = session.calls[0]
     assert url == "https://portal.test/api/cdr/wireless"
     assert kwargs["params"] == {
-        "dt_from": "2026-12-08T00:00:00Z",
-        "dt_to": "2026-12-09T00:00:00Z",
+        "direction": "outbound",
+        "block_type": "wireless_ani",
+        "dt_from": "2026-12-08T00:00",
+        "dt_to": "2026-12-08T23:59",
         "page": 1,
         "per_page": 500,
     }
     assert isinstance(kwargs["auth"], HTTPBasicAuth)
     assert kwargs["headers"]["Accept"] == "application/json"
+
+
+def test_block_types_map_to_the_portal_values():
+    for source, block_type in (("dno", "dno"), ("youmail", "youmail")):
+        session = FakeSession([])
+        client = SwitchPortalClient(
+            "https://portal.test", {source: "/cdr"}, token="tok", session=session
+        )
+        client.fetch_page(source, "a", "b", 1, 50)
+        assert session.calls[0][1]["params"]["block_type"] == block_type
 
 
 def test_priority_adds_duration_filter():
@@ -73,6 +85,8 @@ def test_priority_adds_duration_filter():
 
     _, kwargs = session.calls[0]
     assert kwargs["params"]["dur_min"] == 120
+    assert kwargs["params"]["direction"] == "outbound"
+    assert "block_type" not in kwargs["params"]
     assert kwargs["auth"] is None
     assert kwargs["headers"]["Authorization"] == "Bearer tok"
 

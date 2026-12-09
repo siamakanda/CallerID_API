@@ -33,7 +33,7 @@ logger = logging.getLogger(__name__)
 
 JOB_NAME = "cdr_sync"
 LOAD_RETRY_SECONDS = 60.0
-API_TIME_FORMAT = "%Y-%m-%dT%H:%M:%SZ"
+API_TIME_FORMAT = "%Y-%m-%dT%H:%M"
 
 _ANI_KEYS = (
     "ani",
@@ -77,9 +77,12 @@ SOURCES = (
 
 
 def utc_day_window(day: str) -> tuple[str, str]:
-    """Return the half-open ISO-8601 window for a ``YYYY-MM-DD`` UTC day."""
+    """Return the portal's ``dt_from``/``dt_to`` window for a UTC day.
+
+    SwitchPortal expects ``YYYY-MM-DDTHH:MM`` and documents the day as 00:00–23:59.
+    """
     start = datetime.combine(date.fromisoformat(day), dtime.min, tzinfo=UTC)
-    end = start + timedelta(days=1)
+    end = datetime.combine(date.fromisoformat(day), dtime(23, 59), tzinfo=UTC)
     return start.strftime(API_TIME_FORMAT), end.strftime(API_TIME_FORMAT)
 
 
@@ -432,7 +435,7 @@ def main(argv: list[str] | None = None) -> int:
     import argparse
 
     from callerid.adapters.switchportal import SwitchPortalClient
-    from callerid.settings import load_settings
+    from callerid.settings import load_env_file, load_settings
 
     parser = argparse.ArgumentParser(
         prog="python -m callerid.jobs.cdr_sync",
@@ -442,8 +445,14 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--day", help="YYYY-MM-DD (default: previous UTC day)")
     parser.add_argument("--page", type=int, default=1)
     parser.add_argument("--per-page", type=int, default=None)
+    parser.add_argument(
+        "--env-file",
+        help="load KEY=VALUE config first (e.g. /etc/callerid-api.env or .env)",
+    )
     args = parser.parse_args(argv)
 
+    if args.env_file:
+        load_env_file(args.env_file)
     settings = load_settings()
     if not settings.cdr_sync_configured:
         print("CDR sync is not configured (URL/auth/paths missing).")
@@ -455,13 +464,15 @@ def main(argv: list[str] | None = None) -> int:
     day = args.day or previous_utc_day()[0]
     dt_from, dt_to = utc_day_window(day)
     per_page = args.per_page or settings.switchportal_per_page
+    use_basic = settings.switchportal_auth == "basic"
     client = SwitchPortalClient(
         settings.switchportal_url,
         settings.cdr_paths,
-        username=settings.switchportal_username,
-        password=settings.switchportal_password,
-        token=settings.switchportal_token,
+        username=settings.switchportal_username if use_basic else "",
+        password=settings.switchportal_password if use_basic else "",
+        token="" if use_basic else settings.switchportal_token,
         records_key=settings.switchportal_records_key,
+        direction=settings.switchportal_direction,
     )
     try:
         records = client.fetch_page(args.source, dt_from, dt_to, args.page, per_page)

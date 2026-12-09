@@ -119,11 +119,20 @@ previous UTC day (07:00 by default, `CID_CDR_SYNC_HOUR_UTC`):
 - `wireless` → WIRELESS, `dno` → DNO, `youmail` → YOUMAIL (all block serving)
 - `priority` → PRIORITY (keeps normal ordering; skips RoboKiller checks)
 
-Credentials are HTTP Basic: `CID_SWITCHPORTAL_USERNAME` / `CID_SWITCHPORTAL_PASSWORD`
-(`PORTAL_USERNAME` / `PORTAL_PASSWORD` also work), or `CID_SWITCHPORTAL_TOKEN` for a bearer
-token. Progress is recorded in `job_runs`, so a crashed run resumes at the next page and a
-re-run is idempotent. The page size is pinned per run, so changing
-`CID_SWITCHPORTAL_PER_PAGE` cannot shift a resume.
+The portal is `https://switchportal.instacall.digital` and all four sources use
+`/api/admin/v1/cdrs/search`. It requires a Bearer API key:
+
+```
+CID_SWITCHPORTAL_AUTH=token
+CID_SWITCHPORTAL_TOKEN=nvx_adm_...
+```
+
+The `__Host-nx_adm` browser cookie is **not** the API key. `CID_SWITCHPORTAL_AUTH=basic` with
+`CID_SWITCHPORTAL_USERNAME` / `CID_SWITCHPORTAL_PASSWORD` is available as a fallback. Requests
+send `direction=outbound`, `block_type` (`wireless_ani`/`dno`/`youmail`) or `dur_min=120` for
+priority, and `dt_from`/`dt_to` in `YYYY-MM-DDTHH:MM` (`00:00`–`23:59`). Progress is recorded in
+`job_runs`, so a crashed run resumes at the next page and a re-run is idempotent. The page size
+is pinned per run, so changing `CID_SWITCHPORTAL_PER_PAGE` cannot shift a resume.
 
 Set `CID_SWITCHPORTAL_ANI_FIELD` and `CID_SWITCHPORTAL_RECORDS_KEY` once the portal schema is
 known. A non-empty page with no valid ANIs, or an invalid ratio above
@@ -132,6 +141,7 @@ Verify the live shape without writing anything:
 
 ```bash
 sudo -u callerid /opt/callerid-api/venv/bin/python -m callerid.jobs.cdr_sync \
+    --env-file /etc/callerid-api.env \
     --source wireless --day 2026-12-08
 ```
 

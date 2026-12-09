@@ -59,16 +59,8 @@ def _env_str_any(names: tuple[str, ...], default: str = "") -> str:
     return default
 
 
-def _load_dotenv(path: Path | None = None) -> None:
-    """Load a local ``.env`` without overriding already-set environment variables.
-
-    Disabled unless ``CID_LOAD_DOTENV=1``. Production uses systemd's ``EnvironmentFile``; this
-    opt-in exists so local development can use ``.env`` without a stray file silently
-    supplying credentials to a deployed service.
-    """
-    if os.environ.get("CID_LOAD_DOTENV", "").strip().lower() not in ("1", "true", "yes", "on"):
-        return
-    env_path = path or (PROJECT_ROOT / ".env")
+def _parse_env_file(env_path: Path) -> None:
+    """Load ``KEY=VALUE`` lines without overriding already-set environment variables."""
     try:
         lines = env_path.read_text(encoding="utf-8").splitlines()
     except OSError:
@@ -84,6 +76,27 @@ def _load_dotenv(path: Path | None = None) -> None:
             value = value[1:-1]
         if key and key not in os.environ:
             os.environ[key] = value
+
+
+def load_env_file(path: Path | str) -> None:
+    """Explicitly load an operator-supplied env file (used by the CDR dry-run CLI).
+
+    Unlike the implicit ``.env`` path, this does not require ``CID_LOAD_DOTENV``: the caller
+    named the file on the command line.
+    """
+    _parse_env_file(Path(path))
+
+
+def _load_dotenv(path: Path | None = None) -> None:
+    """Load a local ``.env`` without overriding already-set environment variables.
+
+    Disabled unless ``CID_LOAD_DOTENV=1``. Production uses systemd's ``EnvironmentFile``; this
+    opt-in exists so local development can use ``.env`` without a stray file silently
+    supplying credentials to a deployed service.
+    """
+    if os.environ.get("CID_LOAD_DOTENV", "").strip().lower() not in ("1", "true", "yes", "on"):
+        return
+    _parse_env_file(path or (PROJECT_ROOT / ".env"))
 
 
 @dataclass(frozen=True)
@@ -131,10 +144,12 @@ class Settings:
 
     # SBC CDR sync
     switchportal_url: str = ""
+    switchportal_auth: str = "token"
     switchportal_token: str = ""
     switchportal_username: str = ""
     switchportal_password: str = ""
-    switchportal_per_page: int = 1_000
+    switchportal_per_page: int = 50
+    switchportal_direction: str = "outbound"
     switchportal_ani_field: str = ""
     switchportal_records_key: str = ""
     cdr_max_invalid_ratio: float = 0.5
@@ -185,6 +200,8 @@ class Settings:
             raise ValueError("cdr_max_pages must be at least 1")
         if self.switchportal_per_page < 1:
             raise ValueError("switchportal_per_page must be positive")
+        if self.switchportal_auth not in ("token", "basic"):
+            raise ValueError("switchportal_auth must be 'token' or 'basic'")
         if not 0.0 <= self.cdr_max_invalid_ratio <= 1.0:
             raise ValueError("cdr_max_invalid_ratio must be between 0 and 1")
 
@@ -199,9 +216,9 @@ class Settings:
 
     @property
     def cdr_auth_configured(self) -> bool:
-        return bool(self.switchportal_token) or bool(
-            self.switchportal_username and self.switchportal_password
-        )
+        if self.switchportal_auth == "basic":
+            return bool(self.switchportal_username and self.switchportal_password)
+        return bool(self.switchportal_token)
 
     @property
     def cdr_sync_configured(self) -> bool:
@@ -242,6 +259,7 @@ def load_settings() -> Settings:
         buffer_max=_env_int("CID_BUFFER_MAX", 100_000),
         buffer_batch=_env_int("CID_BUFFER_BATCH", 1_000),
         switchportal_url=_env_str("CID_SWITCHPORTAL_URL", ""),
+        switchportal_auth=_env_str("CID_SWITCHPORTAL_AUTH", "token"),
         switchportal_token=_env_str("CID_SWITCHPORTAL_TOKEN", ""),
         switchportal_username=_env_str_any(
             ("CID_SWITCHPORTAL_USERNAME", "PORTAL_USERNAME"), ""
@@ -249,7 +267,8 @@ def load_settings() -> Settings:
         switchportal_password=_env_str_any(
             ("CID_SWITCHPORTAL_PASSWORD", "PORTAL_PASSWORD"), ""
         ),
-        switchportal_per_page=_env_int("CID_SWITCHPORTAL_PER_PAGE", 1_000),
+        switchportal_per_page=_env_int("CID_SWITCHPORTAL_PER_PAGE", 50),
+        switchportal_direction=_env_str("CID_SWITCHPORTAL_DIRECTION", "outbound"),
         switchportal_ani_field=_env_str("CID_SWITCHPORTAL_ANI_FIELD", ""),
         switchportal_records_key=_env_str("CID_SWITCHPORTAL_RECORDS_KEY", ""),
         cdr_max_invalid_ratio=_env_float("CID_CDR_MAX_INVALID_RATIO", 0.5),
