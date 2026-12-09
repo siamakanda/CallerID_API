@@ -12,6 +12,7 @@ from callerid.checking.retry import RetryPolicy
 from callerid.checking.worker import BatchProcessor, CheckWorker
 from callerid.db.registry import Registry
 from callerid.flags import PRIORITY, WIRELESS
+from callerid.loadmonitor import LoadMonitor
 from callerid.models import ScrapeResult
 from callerid.statuses import CHECKING, DONE, FAILED, PENDING
 
@@ -271,6 +272,17 @@ async def test_blocked_after_claim_is_not_scraped(registry, settings):
 
 
 # -- maintenance -------------------------------------------------------------
+
+
+def test_cpu_only_gate_ignores_in_flight_requests():
+    load = LoadMonitor(cpu_high=75, cpu_low=60, sample_seconds=1)
+
+    load.note_request(1)
+    assert load.should_pause() is True
+    assert load.should_pause_cpu() is False
+
+    load.paused = True
+    assert load.should_pause_cpu() is True
 
 
 async def test_maintenance_recovers_stale_claims(registry, settings):

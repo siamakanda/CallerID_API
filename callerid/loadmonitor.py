@@ -55,6 +55,14 @@ class LoadMonitor:
     def should_pause(self) -> bool:
         return self.paused or self.in_flight > 0
 
+    def should_pause_cpu(self) -> bool:
+        """CPU hysteresis only.
+
+        Background jobs that must not be starved by steady request traffic use this instead
+        of :meth:`should_pause`, whose in-flight guard is for the checker.
+        """
+        return self.paused
+
     def snapshot(self) -> dict[str, object]:
         return {
             "cpu_percent": round(self.cpu, 1),
