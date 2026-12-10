@@ -546,7 +546,7 @@ python -m callerid.jobs.cdr_sync --env-file /etc/callerid-api.env \
 - [ ] Enable `CID_API_KEY_REQUIRED` and `CID_RATE_LIMIT_ENABLED` (owner deferred; currently
   matching the previous production behavior).
 - [ ] Agree the target RPS/p99 and compare against a production baseline.
-- [ ] Push `smartAPI` to origin for off-host source history.
+- [x] Pushed `smartAPI` to origin; CI runs on the branch.
 
 ## 16. Guardrails
 
