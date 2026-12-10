@@ -1,562 +1,680 @@
 # AGENTS.md — CallerID_API "smartAPI"
 
-This file is the implementation contract for coding agents working on this branch
-(`smartAPI`). It supersedes `plan.md` where they disagree.
+**Last updated:** 2026-12-10 (UTC)
+**Branch:** `smartAPI` (pushed to `origin`; CI runs on this branch)
+**Status:** **LIVE in production.** Core engine, flags, CDR sync, migration, and deployment are
+complete. A **30-day all-customer CDR backfill is currently running** in-process.
+**Production:** `https://cidapi.autovoiceintegration.com`
 
-Read this before changing code. Keep it current when decisions change.
-
----
-
-## 1. Mission
-
-Evolve the existing CallerID_API service — do **not** rewrite it — so that it:
-
-1. Adds a daily SBC CDR sync that imports Wireless, DNO, YouMail, and Priority Good Numbers.
-2. Replaces the single-valued `status` model with a flags bitmask so one number can carry
-   several reasons and a Priority mark at once.
-3. Moves the `/generate` hot path off the database entirely (in-memory block index + buffered
-   enqueue).
-4. Keeps the existing load gate, retry/backoff, and "only a real verdict excludes" safeguard.
-5. Raises the load thresholds to 75% pause / 60% resume, configurable.
-
-The existing layered `callerid/` package stays. The target layout below is a **logical**
-mapping onto it; do not rename or move packages wholesale.
-
-### Non-goals (do not build)
-
-- Postgres or a separate worker process. One process, one writer, `workers=1`.
-- Multiple API instances or horizontal scaling.
-- Whitelist-first or weighted Priority serving. (Priority is "skip checks only" — see §5.)
-- Bloom filter / `pyroaring`. Stay on `set[int]` until blocked numbers exceed ~5M.
-- APScheduler. Use one plain asyncio loop plus `job_runs`.
-- Changing the CSV `Thousands[0]` distribution quirk.
-- Deleting rows. The registry is permanent; flags are OR-ed only.
+This file is the implementation contract, production runbook, and current status record. Read it
+before changing code or operating the service. Where older documents disagree, this file wins.
 
 ---
 
-## 2. Current state (baseline)
+## 1. Product requirement (what we want)
 
-- Package: `callerid/` (FastAPI + aiosqlite + psutil + vendored `did_intel` scraper).
-- One table `number_registry`, statuses `pending|checking|whitelisted|excluded|failed`.
-- `/generate` does one `get_status` DB read per candidate, then `enqueue_if_new`.
-- Background `CheckWorker` scrapes `pending` rows, classifies, retries with backoff.
-- Production DB (as of this spec): ~855k rows, ~834k whitelisted, ~20.5k excluded,
-  ~123 failed, ~87k new rows/day, ~152 MB.
-- Load defaults are 70/50. Single systemd service, nginx reverse proxy on `127.0.0.1:5002`.
-- Tests: `python -m pytest tests -q`; lint: `ruff check callerid tests`.
+The service exists to generate caller-ID numbers for an outbound calling engine:
 
-Capture a latency baseline of `/generate` before starting step 2.
+1. On `GET /generate?cid=…`, instantly return a random 11-digit US number from the ranges in
+   `filtered_providers.csv`, biased by the caller's area code.
+2. Do **not** serve a number that is on a block list. Re-sample up to
+   `CID_MAX_GENERATE_ATTEMPTS`; return `503` on exhaustion. Allowed and unknown numbers pass.
+3. Drop accepted numbers on a bounded queue. A background worker checks them only when server
+   load is below the threshold (pause at 75%, resume at 60%).
+4. Maintain these logical lists:
+   - Whitelist / Allowed
+   - Priority Good Numbers ("skip checks only", not preferred in ordering)
+   - RoboKiller Exclude
+   - Known Wireless ANI Exclude
+   - Known DNO Exclude
+   - YouMail Spam ANI Exclude
+   - Blocked = any of the block reasons; block wins over allow/priority
+5. The worker sends queued numbers to the RoboKiller checker. `Positive` → Allowed;
+   `Negative`/`Neutral`/`Not Found`/`No Data Available`/`robokiller_status=Blocked` → RK Exclude;
+   transient errors are retried and never exclude.
+6. Every day at 07:00 UTC (configurable), import the previous UTC day's SBC CDRs from four
+   sources into the appropriate lists:
+   - `wireless_ani` → Wireless ANI block
+   - `dno` → DNO block
+   - `youmail` → YouMail block
+   - `priority` (`dur_min=120`) → Priority (skip checks only)
+7. First initialization can backfill 7/30 days of history using the same import path.
+8. Lists grow forever and flags are **OR-only**; lookups must stay fast enough that
+   `/generate` never depends on the database.
+
+### Non-goals / locked decisions
+
+- One process, `workers=1`; no Postgres, no separate worker process, no horizontal scaling.
+- No APScheduler; one asyncio loop plus `job_runs`.
+- No weighted/whitelist-first Priority serving. Priority only suppresses checking.
+- No Bloom filter/pyroaring yet; stay on `set[int]` until blocked numbers approach ~4–5M.
+- Do not change the CSV `Thousands[0]` distribution quirk.
+- Never delete registry rows; flags are never cleared in normal operation.
+- Do not invent portal paths, schemas, or credentials. The portal contract is documented below.
 
 ---
 
-## 3. Target stack
+## 2. Current production status (2026-12-10)
 
-| Concern | Choice |
+| Item | State |
 |---|---|
-| Language/API | Existing Python + FastAPI + uvicorn, `workers=1` |
-| Store | SQLite WAL via `aiosqlite` (single connection + write lock) |
-| Hot-path lookup | In-memory `BlockIndex` (`set[int]`) |
-| Hot-path enqueue | Bounded `asyncio.Queue` + background batched writer |
-| Scheduler | Plain asyncio daily job (no APScheduler) |
-| HTTP client | `requests` (sync; run via `asyncio.to_thread`) |
-| Load sampling | `psutil` (existing) |
-| Config | Extend the existing frozen-dataclass `callerid/settings.py` |
-| Deploy | Existing systemd + nginx; add modest `Nice=`/`CPUWeight=` |
+| Service | `callerid-api` active + enabled, one worker |
+| Public URL | `https://cidapi.autovoiceintegration.com` |
+| Health | `/health` **200** for GET and HEAD; `/` also supports both |
+| `/generate` | **200**, returns 11-digit number |
+| Auth | **DISABLED** (`CID_API_KEY_REQUIRED=false`) — owner deferred |
+| Rate limiting | **DISABLED** (`CID_RATE_LIMIT_ENABLED=false`) — owner deferred |
+| Nginx rate limit | Disabled to match the app |
+| TLS | Active (Let's Encrypt), HSTS enabled |
+| DB | `/var/lib/callerid-api/callerid.db`, SQLite WAL, mode `600`, ~310MB before backfill |
+| Migration | Complete: 901,364 legacy rows migrated, 0 invalid |
+| Current rows | ~942k before the 30-day backfill; growing |
+| Legacy table | `number_registry_legacy` retained (901,364 rows) |
+| Blocked index | 53,768 before the backfill; loaded in ~0.02s |
+| CDR scope | **All customers** (`CID_SWITCHPORTAL_CUSTOMER_ID` empty) |
+| CDR page size | **100** (portal max), pinned per run |
+| CDR catch-up | **30 days** (31 dates including the previous day) |
+| Auth mode | Session login with portal username/password |
+| Backfill | **RUNNING**: Nov 9 → Dec 9, 2026 (today Dec 10 excluded) |
+| Backups | Pre-migration snapshots + daily 03:15 cron; all `600` |
+| Logs | journald; nginx access log is redacted (`$uri`, no query string) |
+| Branch | `smartAPI` pushed; CI configured for `main` and `smartAPI` |
 
-Add `requests` to `requirements.txt`. Do **not** add `pydantic-settings`; extend the
-existing settings dataclass.
+### Current backfill progress
 
-`load_settings()` also reads a local `.env` (without overriding real environment variables) so
-development can use `PORTAL_USERNAME`/`PORTAL_PASSWORD`. Production still uses systemd's
-`EnvironmentFile`.
+Started 2026-12-10 ~15:22 UTC after a fresh backup and restart.
 
-### Module mapping (logical layer → existing path)
+- Window: **2026-11-09 → 2026-12-09** (last 30 complete days; today is left for the daily run)
+- Scope: **all customers**
+- Expected completion rows in `job_runs`: **124** (31 days × 4 sources)
+- Snapshot at 15:26 UTC: **16 done + 1 running**; Nov 11 wireless in progress
+- Rate/estimate: roughly 40–90 minutes for ~700k rows / ~7k requests
+- Service remains healthy during the backfill; block index updates per imported page
+- `wireless` for 2026-11-09 returned 0 rows and was marked done; this appears to be an empty
+  portal day, not an error. Empty days are valid and complete.
 
-| Logical layer | Path |
-|---|---|
-| `api` | `callerid/http/` (`routes_generate.py`, `routes_inspect.py`, `auth.py`, `ratelimit.py`, `middleware.py`) |
-| `domain` | `callerid/phone.py`, `callerid/statuses.py`, new `callerid/flags.py` |
-| `generation` | `callerid/generation/provider_table.py`, `service.py` |
-| `registry` | `callerid/db/` + new `callerid/db/block_index.py`, `callerid/db/buffer.py` |
-| `workers` | `callerid/checking/worker.py`, `callerid/loadmonitor.py` |
-| `jobs` | new `callerid/jobs/cdr_sync.py`; move `checking/maintenance.py` under `callerid/jobs/` only if it stays a pure move |
-| `adapters` | `callerid/checking/scraper.py` (RoboKiller), new `callerid/adapters/switchportal.py` |
-| `config` | `callerid/settings.py` |
+Monitor:
+
+```bash
+watch -n 30 "sqlite3 /var/lib/callerid-api/callerid.db \
+  \"SELECT day, source, status, last_page, rows_seen, rows_imported \
+    FROM job_runs WHERE day >= '2026-11-09' ORDER BY day, source;\""
+```
+
+Completion count:
+
+```bash
+sqlite3 /var/lib/callerid-api/callerid.db \
+ "SELECT COUNT(*) FROM job_runs \
+  WHERE day BETWEEN '2026-11-09' AND '2026-12-09' AND status='done';"
+# target: 124
+```
+
+Today's **2026-12-10** CDRs will be imported by the daily run at **2026-12-11 07:00 UTC**.
+
+---
+
+## 3. Architecture / file map
+
+```
+callerid/
+  app.py                 composition root, lifespan, task wiring, block-index load
+  settings.py            frozen Settings dataclass; env loading (dotenv opt-in)
+  flags.py               ALLOWED/PRIORITY/RK_EXCLUDE/WIRELESS/DNO/YOUMAIL, masks
+  statuses.py            pending|checking|done|failed lifecycle
+  phone.py               normalize_cid, to_number (int key), format_national/dialable
+  loadmonitor.py         CPU hysteresis + in-flight guard; should_pause_cpu()
+  concurrency.py         wait_or_stop helper
+  logging_config.py      journald-friendly logging
+  db/
+    database.py          SCHEMA, connection/WAL/write lock, legacy migration
+    numbers.py           NumberRepository: flags/state/verdicts/upserts
+    queue.py             QueueRepository: claim/defer/recover
+    reports.py           counts/lists; exclusive predicates
+    jobs.py              JobRepository: resumable job_runs
+    block_index.py       in-memory set[int] + SIZE_WARN_THRESHOLD (4M)
+    buffer.py            bounded asyncio.Queue + batched writer
+  generation/
+    provider_table.py    CSV loader; preserves Thousands[0]
+    ranges.py            per-state uniform bisect sampler
+    service.py           DB-free candidate + block-index check + buffer
+  checking/
+    worker.py            claim, pre-scrape no-check re-read, file verdicts
+    classification.py    Positive/negative/transient classification
+    scraper.py           RoboKiller adapter (vendored did_intel)
+    retry.py             exponential backoff
+    maintenance.py       stale claims, failed requeue, warning, DB maintenance
+  http/
+    routes_generate.py   /generate, /health (GET+HEAD), /
+    routes_inspect.py    /stats, /whitelist, /excludelist, /pending, /failed, /priority
+    deps.py              FastAPI dependency providers
+    auth.py              constant-time X-API-Key
+    ratelimit.py         per-IP token bucket
+    middleware.py        rate-limit middleware; /health exempt
+  jobs/cdr_sync.py       daily resumable CDR sync + catch-up + retries + dry-run CLI
+  adapters/switchportal.py  session login, query params, response extraction
+tests/                   178 tests
+deploy/                  systemd, nginx, env example, backup/growth/vacuum scripts, README
+linux_deploy.sh          one-shot idempotent production deploy
+AGENTS.md                this file
+plan.md                  historical pre-smartAPI design; superseded by this file
+```
 
 ---
 
 ## 4. Data model
 
-### 4.1 Flags
-
-`callerid/flags.py`:
+### 4.1 Flags (`callerid/flags.py`)
 
 ```python
-ALLOWED    = 1 << 0   # 1   verified good (or trusted)
-PRIORITY   = 1 << 1   # 2   Priority Good Number (skip checks only)
-RK_EXCLUDE = 1 << 2   # 4   RoboKiller says exclude
-WIRELESS   = 1 << 3   # 8   SBC CDR wireless ANI
-DNO        = 1 << 4   # 16  SBC CDR Do-Not-Originate
-YOUMAIL    = 1 << 5   # 32  SBC CDR YouMail
-BLOCK_MASK = RK_EXCLUDE | WIRELESS | DNO | YOUMAIL  # 60
+ALLOWED    = 1 << 0   # 1
+PRIORITY   = 1 << 1   # 2   skip checks only
+RK_EXCLUDE = 1 << 2   # 4
+WIRELESS   = 1 << 3   # 8
+DNO        = 1 << 4   # 16
+YOUMAIL    = 1 << 5   # 32
+BLOCK_MASK = RK_EXCLUDE | WIRELESS | DNO | YOUMAIL   # 60
+PRIORITY_MASK = PRIORITY                               # 2
+NO_CHECK_MASK = PRIORITY | BLOCK_MASK                  # 62
 ```
 
 Rules:
 
-- The block/allow reason is the bitmask. `state` is lifecycle only.
-- **Serving rule: blocked iff `flags & BLOCK_MASK != 0`. Any block bit wins over ALLOWED/PRIORITY.**
-- Flags are **only ever OR-ed in**. Nothing clears a flag. CDR sync and the RoboKiller worker
-  cannot clobber each other.
-- These flags are independent; a number may be `PRIORITY|WIRELESS` (still blocked, because
-  block wins).
+- Served iff `(flags & 60) == 0`. Any block bit wins over ALLOWED/PRIORITY.
+- Flags are OR-only. Normal code never clears a bit.
+- Priority never implies ALLOWED and never changes ordering.
+- A row may be blocked and Priority at once; block wins.
+- `NO_CHECK_MASK` rows are never claimed/scraped; if one is claimed before the flag lands,
+  defer/recover/requeue resolve it to `done`.
 
-### 4.2 Schema
-
-Rename the physical table to `numbers` and add `flags`/`state`. Keep the existing verdict
-columns for audit and `/stats`.
+### 4.2 Tables (`callerid/db/database.py`)
 
 ```sql
-CREATE TABLE IF NOT EXISTS numbers (
-    number            INTEGER PRIMARY KEY,   -- national 10-digit, no leading 1
-    flags             INTEGER NOT NULL DEFAULT 0,
-    state             TEXT    NOT NULL DEFAULT 'pending',  -- pending|checking|done|failed
-    attempts          INTEGER NOT NULL DEFAULT 0,
-    next_attempt_at   REAL    NOT NULL DEFAULT 0,
-    reputation        TEXT,
-    robokiller_status TEXT,
-    user_reports      TEXT,
-    total_calls       TEXT,
-    last_call         TEXT,
-    scraped_at        TEXT,
-    last_error        TEXT,
-    created_at        REAL    NOT NULL,
-    updated_at        REAL    NOT NULL
-);
+numbers(
+  number INTEGER PRIMARY KEY,          -- 10-digit national int
+  flags INTEGER NOT NULL DEFAULT 0,
+  state TEXT NOT NULL DEFAULT 'pending', -- pending|checking|done|failed
+  attempts, next_attempt_at, reputation, robokiller_status, user_reports,
+  total_calls, last_call, scraped_at, last_error, created_at, updated_at
+)
 
--- Queue index: only pending rows are claimable.
-CREATE INDEX IF NOT EXISTS idx_numbers_due
-    ON numbers(next_attempt_at) WHERE state = 'pending';
-CREATE INDEX IF NOT EXISTS idx_numbers_state ON numbers(state);
+job_runs(
+  job, day, source, per_page, last_page, status,
+  error, rows_seen, rows_imported, rows_invalid, updated_at,
+  PRIMARY KEY (job, day, source)
+)
 ```
 
-`job_runs` (for resumable, idempotent CDR sync):
+Indexes:
 
-```sql
-CREATE TABLE IF NOT EXISTS job_runs (
-    job        TEXT NOT NULL,
-    day        TEXT NOT NULL,        -- YYYY-MM-DD (UTC window)
-    source     TEXT NOT NULL,        -- wireless | dno | youmail | priority
-    per_page   INTEGER NOT NULL,     -- pinned for the run so resume aligns
-    last_page  INTEGER NOT NULL DEFAULT 0,
-    status     TEXT NOT NULL,        -- running | partial | done | failed
-    error      TEXT,
-    updated_at REAL NOT NULL,
-    PRIMARY KEY (job, day, source)
-);
-```
+- `idx_numbers_due(next_attempt_at) WHERE state='pending'` — claim queue
+- `idx_numbers_state_updated(state, updated_at)` — list pages
+- `idx_numbers_whitelist(updated_at) WHERE (flags & 1)!=0 AND (flags & 60)=0`
+- `idx_numbers_blocked(updated_at) WHERE (flags & 60)!=0`
+- `idx_numbers_priority(updated_at) WHERE (flags & 2)!=0`
 
-Optional (only if audit/provenance is requested): an append-only
-`number_events(number, source, flag, occurred_at)` table. Do not add it speculatively.
+`blocked_numbers()` and `blocked_count()` inline the mask constant so SQLite uses the partial
+index; queried plans are `SCAN numbers USING INDEX idx_numbers_blocked`.
 
-### 4.3 Canonical key and validation
+### 4.3 Legacy migration
 
-- Canonical internal key is `int` (10-digit national).
-- Accept input only if, after stripping non-digits and a leading `1`, it is exactly 10 digits
-  and the NPA starts with 2–9. Reject leading-zero / invalid NPAs and count them per source.
-- `normalize_cid` stays for the `/generate` query parameter. Add a helper that returns the
-  canonical `int`; format back to dialable with `"1" + f"{number:010d}"`.
-- Before migrating, audit `number_registry` for values that cannot be represented as a valid
-  10-digit integer. Log them and keep them in the legacy table; do not silently lose rows.
+Runs automatically in `Database.connect()` on the first start of the new build:
 
-### 4.4 Migration from `number_registry`
-
-Create `numbers`, backfill in batches (~5k) during an off-peak window, after a backup:
-
-| Old status | New state | Flags |
-|---|---|---|
-| `whitelisted` | `done` | `ALLOWED` |
-| `excluded` | `done` | `RK_EXCLUDE` |
-| `failed` | `failed` | none |
-| `pending` | `pending` | none |
-| `checking` | `pending` | none (reclaimed) |
-
-- Idempotent: `INSERT ... ON CONFLICT(number) DO UPDATE SET flags = numbers.flags | excluded.flags`.
-  Duplicate canonical keys (e.g. a 10-digit and an 11-digit legacy spelling of the same number)
-  merge their flags instead of dropping one.
-- Preserve all verdict columns and `created_at`/`updated_at`.
-- The migration runs automatically inside `Database.connect()` on first start with the new
-  build, inside the write lock. `linux_deploy.sh` stops the service and takes a
-  `pre-migration-*.db` backup first.
-- Invalid rows are counted, sampled (masked) in the log, and left in
-  `number_registry_legacy`; `numbers` therefore holds the *valid* subset. Verify
-  `processed + invalid == legacy total` and the flag distribution in the startup log.
-- Keep `number_registry_legacy` as the audit/rollback source. Do not drop it while it holds
-  invalid rows; never write to both tables after cutover.
-
-### 4.5 Compatibility views / queries
-
-Membership is exclusive: a row already resolved by a flag is not queued work.
-
-- `/whitelist` → `(flags & 1) != 0 AND (flags & 60) = 0`
-- `/excludelist` → `(flags & 60) != 0`
-- `/priority` → `(flags & 2) != 0`
-- `/pending` → `state = 'pending' AND (flags & 62) = 0`
-- `/failed` → `state = 'failed' AND (flags & 62) = 0`
-- Update `ReportRepository.counts()` and `callerid/cli.py` (`callerid-lists`) to query the new
-  columns with the same predicates. Keep the existing endpoint shapes.
+- Keyset pagination by `rowid`, batches of 5k, commits every 50k.
+- Mapping: `whitelisted→done/ALLOWED`, `excluded→done/RK_EXCLUDE`, `failed→failed`,
+  `pending→pending`, `checking→pending`.
+- OR-upsert merges duplicate canonical keys (10-digit vs 11-digit spellings).
+- Invalid rows are counted/sampled (masked) and left in `number_registry_legacy`.
+- Result on production: **901,364/901,364 valid, 0 invalid** in ~27s.
+- `number_registry_legacy` is retained for rollback; do not drop until the release is accepted.
+- `linux_deploy.sh` takes a `pre-migration-*.db` backup before starting the new build.
 
 ---
 
-## 5. Priority policy (LOCKED)
-
-**Priority = "skip checks only."**
-
-- Priority numbers are **not** preferred, weighted, or reordered during generation. Normal
-  random selection applies.
-- When a row carries `PRIORITY`, it must **never** be sent to RoboKiller.
-  - `claim_batch` excludes `(flags & 2) != 0`.
-  - If CDR sync sets `PRIORITY` on a `pending`/`checking` row, resolve it to
-    `state='done', next_attempt_at=0` without network I/O.
-  - A worker that claimed a row before the Priority bit landed must re-read flags at filing
-    time and must not scrape it.
-- Priority does not imply `ALLOWED`; it only suppresses checking. Block bits still win.
-- Do not add reuse caps or weighted selection. Those are out of scope for this decision.
-- Leave a single, documented extension point if weighted serving is wanted later
-  (`RangeTable.sample` + a priority-aware selector), but do not implement it.
-
----
-
-## 6. Hot path (no database)
-
-Target flow for `GET /generate?cid=`:
+## 5. Hot path — `/generate`
 
 ```
 normalize cid -> area code
 loop up to CID_MAX_GENERATE_ATTEMPTS:
-    candidate = RangeTable.sample(area_code)         # in-memory, bisect
-    if block_index.contains(candidate): continue     # in-memory set
-    buffer.put_nowait(candidate)                     # non-blocking
+    candidate = RangeTable.sample(area_code)   # in-memory bisect, uniform rows
+    if block_index.contains(candidate): continue
+    buffer.put_nowait(candidate)               # non-blocking; drop-on-full counted
     return "1" + f"{candidate:010d}"
 503
 ```
 
-- **No DB read or write on this path.** No `await` on SQLite, no status lookup.
-- Serving only needs "is it blocked?" — never "is it whitelisted?".
-- `note_request(±1)` still wraps the handler in `try/finally` so the load gate sees in-flight
-  requests.
-
-### 6.1 RangeTable
-
-- Load `filtered_providers.csv` once into per-state arrays of `(npa, nxx, thousands)`.
-- Precompute cumulative weights per state; `sample()` uses `bisect` + `random`.
-- Preserve the current `Thousands[0]` quirk.
-- Fall back to all rows for an unknown area code.
-- Keep it pure/in-memory so it is unit-testable.
-
-### 6.2 BlockIndex
-
-`callerid/db/block_index.py`, protocol:
-
-```python
-class BlockIndex(Protocol):
-    def contains(self, number: int) -> bool: ...
-    def add_many(self, numbers: Iterable[int]) -> None: ...
-    def rebuild(self, numbers: Iterable[int]) -> None: ...
-```
-
-- Implementation: `set[int]` (default).
-- Startup order: open DB → `SELECT number FROM numbers WHERE flags & 60 != 0` → `rebuild()` →
-  start buffer flusher → start worker.
-- **Write ordering for every writer:** commit DB first, then `add_many()` the newly blocked
-  numbers. A crash between the two is healed by the startup rebuild.
-- Never remove from the index (flags are never cleared).
-
-### 6.3 Buffered writer
-
-`callerid/db/buffer.py`:
-
-- `asyncio.Queue[int]`, capacity `CID_BUFFER_MAX` (default 100_000).
-- `put_nowait`; if full, drop the newest, increment a counter, and log a rate-limited warning.
-  Never block the request.
-- Flusher task: take one item (await), then drain up to `CID_BUFFER_BATCH` (default 1_000);
-  one transaction of `INSERT OR IGNORE INTO numbers(number, flags, state, ...)
-  VALUES (?, 0, 'pending', ...)`.
-- Expose `dropped`/`flushed` counters via `/stats`.
-- On shutdown: stop accepting, flush remaining items with a bounded deadline (e.g. 5s), then
-  close the DB.
+- No SQLite read/write in the handler; `/generate` has no `RegistryDep`.
+- `note_request(±1)` wraps the handler for the load monitor.
+- Buffer: `CID_BUFFER_MAX=100000`, `CID_BUFFER_BATCH=1000`; flush uses `INSERT OR IGNORE`.
+- On shutdown the buffer stops accepting, drains with a 5s bound, counts any dropped items.
+- Block index is loaded at startup from `numbers WHERE (flags & 60) != 0`, and every writer
+  commits DB first then adds to the index; a crash window is healed by the startup rebuild.
+- The index is never pruned; `/stats` exposes `blocked_index` and warns at 4M.
 
 ---
 
-## 7. Load gate
+## 6. Worker / checking
 
-- Extend existing `LoadMonitor`; keep hysteresis and the in-flight guard.
-- New defaults: `CID_CPU_HIGH=75`, `CID_CPU_LOW=60`, `CID_CPU_SAMPLE_SECONDS=1`.
-- Validation stays: `cpu_low < cpu_high`.
-- Worker checks `should_pause()` every iteration, as today.
-- systemd: add modest `Nice=5` and `CPUWeight=100`. Note in comments that the worker shares
-  the process with the API, so the in-process gate — not `Nice` — is the real control.
-
----
-
-## 8. Checking and classification (keep behavior)
-
-- `Positive` → `ALLOWED` (state `done`).
-- `Negative|Neutral|Not Found|No Data Available`, or `robokiller_status == "Blocked"` →
-  `RK_EXCLUDE` (state `done`).
-- Everything else (timeouts, our request blocked, HTTP errors, parse errors, missing result)
-  → defer with exponential backoff, then terminal `failed`. **Never exclude on a transient.**
-- Filing writes OR the flag and must be idempotent:
-  `UPDATE numbers SET flags = flags | ?, state='done', ... WHERE number=?`.
-- One bad row must not abandon the rest of the batch.
-- A row that gained `PRIORITY` or a block bit while claimed is resolved to `done`; defer,
-  stale-claim recovery, and failed-row requeue must not put it back into `pending`.
-- Reclaim stale `checking` rows periodically and at startup (existing behavior).
-- Re-queue old `failed` rows after `CID_FAILED_REQUEUE_AFTER_SECONDS` (existing behavior).
-  The old "requeue immediately when generated again" path is intentionally gone: the hot path
-  cannot read the database. A `failed` row is still served (it is not blocked) and is
-  re-checked by the periodic maintenance pass.
+- Claims due `pending` rows with `flags & 62 == 0`.
+- Re-reads flags after claim; rows that gained Priority/block are resolved `done` without a
+  scrape.
+- `Positive` → `ALLOWED|done`; negative verdict/`robokiller_status=Blocked` → `RK_EXCLUDE|done`
+  and add to the block index; transient → exponential backoff → `failed`.
+- Stale `checking` rows are reclaimed at startup and periodically.
+- Old `failed` rows are requeued after `CID_FAILED_REQUEUE_AFTER_SECONDS`; rows that gained
+  no-check flags resolve to `done` instead.
+- A `failed` number is still served (it is not blocked); the old immediate "requeue when
+  generated again" behavior is intentionally gone because the hot path cannot read the DB.
+- Load gate: pause at CPU ≥75%, resume ≤60%, sample 1s; also pauses while any `/generate`
+  request is in flight. CDR sync uses CPU-only gating so request traffic cannot starve it.
 
 ---
 
-## 9. SBC CDR sync
+## 7. Lists and inspection API
 
-Adapter: `callerid/adapters/switchportal.py`, behind a small protocol so tests can fake it.
+Membership is exclusive; a row resolved by a flag is not counted as queued work.
 
-```python
-class CdrClient(Protocol):
-    def fetch_page(self, source: str, dt_from: str, dt_to: str,
-                   page: int, per_page: int) -> list[dict]: ...
-```
+| Endpoint | Predicate |
+|---|---|
+| `/whitelist` | `(flags & 1) != 0 AND (flags & 60) = 0` |
+| `/excludelist` | `(flags & 60) != 0` |
+| `/priority` | `(flags & 2) != 0` |
+| `/pending` | `state='pending' AND (flags & 62) = 0` |
+| `/failed` | `state='failed' AND (flags & 62) = 0` |
+| `/stats` | state/flag counts, total rows, load, buffer, blocked index |
+| `/health` | DB ping; GET + HEAD; no auth; no access log |
 
-The protocol is **synchronous** because it is backed by `requests`. The job calls it as
-`await asyncio.to_thread(client.fetch_page, ...)` so the blocking socket never stalls the API.
-All responses are JSON; accept a bare list or a `data`/`results`/`rows`/`items`/`records`
-envelope. `CID_SWITCHPORTAL_RECORDS_KEY` pins the envelope and
-`CID_SWITCHPORTAL_ANI_FIELD` pins the ANI field once documented. An unrecognized non-empty
-payload, a non-empty page with no valid ANIs, or an invalid ratio above
-`CID_CDR_MAX_INVALID_RATIO` marks the run failed/partial instead of silently importing nothing.
-
-The live portal is `https://switchportal.instacall.digital` with
-`/api/admin/v1/cdrs/search` for all four sources. The default auth is a **session login**:
-`POST /api/admin/v1/session/login` with `{"username", "password"}`; the resulting
-`__Host-nx_adm` cookie authenticates subsequent CDR requests. The login requires a same-origin
-`Origin` header. The API's `401 ... expect Authorization: Bearer nvx_adm_...` message is
-misleading — a logged-in session is accepted. `CID_SWITCHPORTAL_AUTH` is `session` by default;
-`token` (Bearer API key) and `basic` remain available. Credentials come from
-`CID_SWITCHPORTAL_USERNAME`/`PASSWORD` or `PORTAL_USERNAME`/`PORTAL_PASSWORD`.
-
-The response has a top-level `rows` list; the caller ANI is `src_number`, so
-`CID_SWITCHPORTAL_RECORDS_KEY=rows` and `CID_SWITCHPORTAL_ANI_FIELD=src_number` are the
-defaults. Requests use `direction=outbound`, `block_type` for `wireless`/`dno`/`youmail`,
-`dur_min=120` for `priority`, and the portal's `YYYY-MM-DDTHH:MM` window (`00:00`–`23:59`).
-`CID_SWITCHPORTAL_CUSTOMER_ID` scopes every source to one customer; when set, the job key is
-`cdr_sync:c<id>` so changing scope re-imports cleanly. The portal caps `per_page` at 100.
-
-### Sources
-
-| Source | Flag | Notes |
-|---|---|---|
-| `wireless` | `WIRELESS` (8) | block |
-| `dno` | `DNO` (16) | block |
-| `youmail` | `YOUMAIL` (32) | block |
-| `priority` (`dur_min=120`) | `PRIORITY` (2) | skip checks only |
-
-- **Do not invent endpoint paths or hostnames.** Base URL and paths come from configuration
-  (`CID_SWITCHPORTAL_URL`, `CID_SWITCHPORTAL_TOKEN`) and the SBC API documentation. If a path
-  is unknown, stop and ask; do not guess.
-- Credentials come from the environment only; never log the password/token or the query
-  string. Preserve the existing redacted access-log posture.
-
-### Job behavior (`callerid/jobs/cdr_sync.py`)
-
-- Runs daily at `CID_CDR_SYNC_HOUR_UTC` (default 07:00 UTC). It also runs a catch-up
-  immediately on startup, so a restart after 07:00 cannot lose the previous day.
-- Window = **previous UTC day**: `[00:00, 24:00)`, computed per day as ISO-8601
-  `dt_from`/`dt_to`. Never hardcode dates. In addition to the previous day, retry
-  `partial`/`failed`/`running` days and backfill missing days within
-  `CID_CDR_CATCHUP_DAYS` (default 7).
-- Use the configured `CID_SWITCHPORTAL_PER_PAGE` (default 100; portal max 100) and pin it in
-  `job_runs.per_page`. A resume must reuse the pinned value even if configuration changed.
-- Paginate until a page returns empty. Before fetching page `p`, read `job_runs`; if the run
-  is `done` and this is a scheduled run, skip; if `partial`/`running`/`failed`, resume at
-  `last_page + 1`. Update `last_page` after each committed batch.
-- Normalize ANIs → canonical `int`; persist `rows_seen`/`rows_imported`/`rows_invalid` in
-  `job_runs` and skip invalid rows with a per-page log line.
-- Upsert in batches (~1,000) with OR semantics:
-  `INSERT ... ON CONFLICT(number) DO UPDATE SET flags = numbers.flags | excluded.flags, ...`.
-- After each committed batch, add newly blocked numbers to `BlockIndex`.
-- If `PRIORITY` is set, resolve pending/checking rows to `done` without scraping.
-- Gate on CPU pressure only (`load.should_pause_cpu()`), not the in-flight request guard:
-  otherwise a busy API starves the sync. Wait until `CID_CDR_SYNC_DEADLINE_MINUTES` while
-  paused, then mark the run `partial`.
-- Hard bounds: `CID_CDR_RUN_MAX_MINUTES` and `CID_CDR_MAX_PAGES` stop a slow or misbehaving
-  portal; both mark the run `partial`.
-- Transient failures and `partial` runs retry `CID_CDR_RETRY_MINUTES` apart, up to
-  `CID_CDR_RETRY_ATTEMPTS` times, before waiting for the next daily tick.
-- HTTP: `requests.Session` with a retrying `HTTPAdapter`, timeouts, exponential backoff, and
-  honoring `429` `Retry-After`. Call it via `asyncio.to_thread`. Error messages must not include
-  the request URL/query string.
-- One run per source at a time (`job_runs` + an asyncio lock).
-- Status transitions: `running` → `done` | `partial` | `failed`, with `error` recorded.
-  `partial` means resumable and is retried by the catch-up pass.
+`/stats` state counts use the same exclusive predicates; flag counts (`whitelisted`,
+`excluded`, `priority`) overlap by design. `total_rows` is the authoritative total.
 
 ---
 
-## 10. Configuration additions
+## 8. SBC CDR sync
 
-Extend `callerid/settings.py` (keep validation in `__post_init__`):
+### 8.1 Portal contract (verified live)
 
-| Variable | Default | Meaning |
-|---|---|---|
-| `CID_CPU_HIGH` | `75` | pause checking at/above |
-| `CID_CPU_LOW` | `60` | resume checking at/below |
-| `CID_CPU_SAMPLE_SECONDS` | `1` | sample cadence |
-| `CID_BUFFER_MAX` | `100000` | enqueue queue capacity |
-| `CID_BUFFER_BATCH` | `1000` | rows per flush transaction |
-| `CID_SWITCHPORTAL_URL` | *(empty)* | SBC base URL; empty disables sync |
-| `CID_SWITCHPORTAL_AUTH` | `session` | `session` (login), `token` (Bearer), or `basic` |
-| `CID_SWITCHPORTAL_USERNAME` / `PORTAL_USERNAME` | *(empty)* | session/basic username |
-| `CID_SWITCHPORTAL_PASSWORD` / `PORTAL_PASSWORD` | *(empty)* | session/basic password; never log |
-| `CID_SWITCHPORTAL_TOKEN` | *(empty)* | optional Bearer API key; never log |
-| `CID_SWITCHPORTAL_PER_PAGE` | `100` | page size (portal max 100), pinned per run |
-| `CID_SWITCHPORTAL_DIRECTION` | `outbound` | portal `direction` filter |
-| `CID_SWITCHPORTAL_CUSTOMER_ID` | *(empty)* | optional customer scope; empty = all |
-| `CID_SWITCHPORTAL_ANI_FIELD` | `src_number` | caller ANI field |
-| `CID_SWITCHPORTAL_RECORDS_KEY` | `rows` | response record list key |
-| `CID_SWITCHPORTAL_ANI_FIELD` | *(empty)* | portal ANI field; set it in production |
-| `CID_SWITCHPORTAL_RECORDS_KEY` | *(empty)* | response envelope key; set it in production |
-| `CID_CDR_MAX_INVALID_RATIO` | `0.5` | mark a page partial above this invalid fraction |
-| `CID_CDR_SYNC_HOUR_UTC` | `7` | daily hour (0–23) |
-| `CID_CDR_SYNC_DEADLINE_MINUTES` | `60` | load-pause retry deadline |
-| `CID_CDR_CATCHUP_DAYS` | `7` | retry/backfill incomplete days (deploy template starts at 1) |
-| `CID_CDR_RETRY_MINUTES` | `15` | delay between transient-failure retries |
-| `CID_CDR_RETRY_ATTEMPTS` | `3` | retries per scheduled/startup run |
-| `CID_CDR_RUN_MAX_MINUTES` | `180` | hard wall-clock bound per run (0 disables) |
-| `CID_CDR_MAX_PAGES` | `10000` | hard page bound per source |
-| `CID_BLOCK_INDEX` | `set` | index implementation name (future: `roaring`, `bloom`) |
-| `CID_MAX_GENERATE_ATTEMPTS` | `50` | unchanged |
+- Base: `https://switchportal.instacall.digital`
+- Path (all sources): `/api/admin/v1/cdrs/search`
+- Login: `POST /api/admin/v1/session/login` with `{"username","password"}`; requires a
+  same-origin `Origin`/`Referer`; sets `__Host-nx_adm`.
+- Auth mode: **session** by default; `token` (Bearer) and `basic` are supported alternatives.
+  The portal's `401 ... expect Authorization: Bearer nvx_adm_...` message is misleading; a
+  logged-in session is accepted.
+- Response envelope: top-level `rows` list; caller ANI field: `src_number`.
+- Page size: **max 100** (verified; 200 is capped to 100). Page 2 is distinct.
+- Date format: `YYYY-MM-DDTHH:MM`; daily window `00:00`–`23:59`.
+- Optional customer filter: `customer_id`.
+- Source filters:
+  - wireless: `block_type=wireless_ani`
+  - dno: `block_type=dno`
+  - youmail: `block_type=youmail`
+  - priority: `dur_min=120` (no `block_type`)
+- Common params: `direction=outbound`, `dt_from`, `dt_to`, `page`, `per_page`.
+- Verified totals for `customer_id=204`, 2026-11-29 → 2026-12-10:
+  - all sources: ~314k
+  - wireless 79, dno 56, youmail 0, priority 237
+- Without `customer_id`, all customers are imported.
 
-Update `deploy/callerid-api.env.example` and the systemd documentation. Keep existing
-variables and defaults unless listed here.
+### 8.2 Job behavior
 
----
+- Daily at `CID_CDR_SYNC_HOUR_UTC` (default 07:00 UTC) for the previous full UTC day.
+- Startup catch-up for the previous day plus incomplete/missing days in
+  `CID_CDR_CATCHUP_DAYS` (currently **30** in production; deploy template starts at 1).
+- Day-by-day windows (not one giant range) so `job_runs` resume, reruns are idempotent, and a
+  partial current day is not marked complete.
+- `job_runs` keyed by `(job, day, source)`; when a customer scope is configured the job key is
+  `cdr_sync:c<id>`, so changing scope re-imports cleanly.
+- Page size pinned per run; changing `CID_SWITCHPORTAL_PER_PAGE` cannot shift a resume.
+- Upsert ORs flags, sets state `done`, `next_attempt_at=0`; CDR rows never need checking.
+- Block-source pages update the live `BlockIndex` after each committed batch.
+- Priority rows are `done` and never scraped.
+- Fail-loud guards:
+  - unrecognized non-empty response envelope → failed
+  - non-empty page with no valid ANIs → failed
+  - invalid ratio above `CID_CDR_MAX_INVALID_RATIO` → partial, no page advance
+- Transient/partial runs retry `CID_CDR_RETRY_MINUTES` apart up to
+  `CID_CDR_RETRY_ATTEMPTS`.
+- Hard bounds: `CID_CDR_RUN_MAX_MINUTES`, `CID_CDR_MAX_PAGES`; marks `partial`.
+- Counters `rows_seen/imported/invalid` persist per `job_runs` row.
+- HTTP errors never include the URL/query string; credentials are never logged.
+- Session 401/403 triggers one re-login and retry.
 
-## 11. Build order (make one commit per step on `smartAPI`)
+### 8.3 First initialization / 7 or 30 days
 
-1. **Flags + schema + migration.** `callerid/flags.py`; `numbers` DDL; data migration with
-   counts; update repositories, reports, CLI; compatibility views. Tests for flag precedence
-   and migration mapping.
-2. **Hot path.** `RangeTable`, `BlockIndex`, buffered writer; refactor `GenerationService` and
-   `/generate`. Tests: no DB access on the hot path (close/patch the DB and assert 200),
-   drop-on-full, startup rebuild.
-3. **Load gate.** 75/60 defaults, 1s sampling, worker wiring. Tests for hysteresis/in-flight.
-4. **CDR sync.** `switchportal` adapter, `job_runs`, pagination/resume, OR-upsert, block-index
-   update, priority resolution. Tests with a fake client (including mid-run failure resume).
-5. **Priority + polish.** Enforce skip-checks in `claim_batch` and filing; update docs, env
-   example, and `plan.md`; run the load test.
+The safe backfill path is the **in-process catch-up**:
 
-Do not proceed to the next step while tests or lint are failing.
+1. Set `CID_CDR_CATCHUP_DAYS=7` or `30` in `/etc/callerid-api.env`.
+2. Take a DB backup (`deploy/backup.sh`).
+3. `systemctl restart callerid-api`.
+4. The startup catch-up imports each complete day in order and updates the live block index.
+5. Monitor `job_runs`; lower `CID_CDR_CATCHUP_DAYS` after completion if desired.
 
----
-
-## 12. Acceptance criteria
-
-Functional:
-
-- [ ] One PK lookup by `number` returns flags/state; a single number can hold multiple reasons.
-- [ ] `flags & BLOCK_MASK != 0` blocks serving; block wins over `ALLOWED`/`PRIORITY`.
-- [ ] Flags are never cleared; a test proves OR-only semantics across worker + CDR writes.
-- [ ] `/generate` performs zero DB reads/writes and returns 200 with the DB connection closed
-      after startup.
-- [ ] Excluded candidates are resampled; exhaustion returns 503.
-- [ ] Priority rows are never sent to RoboKiller and are resolved without network I/O.
-- [ ] Transient scraper errors defer with backoff and never exclude.
-- [ ] CDR sync imports the previous UTC day, paginates to empty, resumes after a crash, and is
-      idempotent on re-run (same flags, no duplicates, no cleared bits).
-- [ ] A restart after the scheduled hour catches up the previous/incomplete days.
-- [ ] A non-empty page with no valid ANIs fails the run instead of marking it done.
-- [ ] `job_runs` reflects `running`/`partial`/`done`/`failed` correctly and records
-      seen/imported/invalid counters.
-- [ ] Migration accounts for every legacy row (`processed + invalid == total`), merges
-      duplicate canonical keys, and maps statuses/flags exactly as §4.4. `numbers` holds all
-      valid rows; invalid rows remain in `number_registry_legacy`.
-
-Non-functional:
-
-- [ ] `ruff check callerid tests` is clean; `python -m pytest tests -q` is green.
-- [ ] `/generate` p99 is no worse than baseline and meets the agreed target RPS while the
-      worker runs (use `wrk` or `locust`; document the command and result).
-- [ ] No secrets in logs or committed files; access logs remain redacted.
-- [ ] `deploy/callerid-api.env.example` documents every new variable.
-- [ ] `plan.md` and this `AGENTS.md` are updated with final behavior.
+A separate CLI/backfill process is intentionally not used for production seeding because its
+in-memory index is not the serving process's index. Today's partial day is excluded; it is
+handled by the next 07:00 run.
 
 ---
 
-## 13. Test plan (minimum)
+## 9. Configuration
 
-- `tests/test_flags.py` — bit values, precedence, OR-only.
-- `tests/test_generator.py` — RangeTable state bias, distribution parity, exhaustion.
-- `tests/test_block_index.py` — add/contains/rebuild, no removal.
-- `tests/test_buffer.py` — batch flush, drop-on-full, shutdown flush, stop accepting.
-- `tests/test_storage.py` — migration mapping/duplicates, partial-index claim, priority/block
-  exclusion, stuck-row resolution, job resume/pinning.
-- `tests/test_cdr_sync.py` — window computation, pagination, resume/pinned page size,
-  idempotency, invalid ANI, fail-loud schema drift, catch-up, bounds, priority resolution.
-- `tests/test_switchportal.py` — envelope/field extraction, auth, redacted HTTP errors.
-- `tests/test_settings.py` — dotenv opt-in.
-- `tests/test_app.py` — hot path with DB unavailable, list endpoints over flags, `/priority`,
-  buffer stats, 503 on exhaustion.
-- `tests/test_cli.py` — new columns/queries.
+### 9.1 Environment variables
+
+| Variable | Default | Production now | Meaning |
+|---|---|---|---|
+| `CID_HOST` | `127.0.0.1` | `127.0.0.1` | bind loopback |
+| `CID_PORT` | `5002` | `5002` | app port |
+| `CID_DB_PATH` | `callerid/data/callerid.db` | `/var/lib/callerid-api/callerid.db` | SQLite DB |
+| `CID_API_KEY_REQUIRED` | `false` | **false** | X-API-Key required |
+| `CID_API_KEYS` | empty | set (secret) | comma-separated keys |
+| `CID_RATE_LIMIT_ENABLED` | `true` | **false** | app token bucket |
+| `CID_RATE_LIMIT_RPS` | `10` | `10` | per-IP sustained rate |
+| `CID_RATE_LIMIT_BURST` | `20` | `20` | per-IP burst |
+| `CID_CPU_HIGH` | `75` | `75` | pause worker |
+| `CID_CPU_LOW` | `60` | `60` | resume worker |
+| `CID_CPU_SAMPLE_SECONDS` | `1` | `1` | CPU sample |
+| `CID_BUFFER_MAX` | `100000` | `100000` | queue capacity |
+| `CID_BUFFER_BATCH` | `1000` | `1000` | flush batch |
+| `CID_SWITCHPORTAL_URL` | empty | `https://switchportal.instacall.digital` | portal base |
+| `CID_SWITCHPORTAL_AUTH` | `session` | `session` | session/token/basic |
+| `CID_SWITCHPORTAL_USERNAME` | empty | set (secret) | session/basic user |
+| `CID_SWITCHPORTAL_PASSWORD` | empty | set (secret) | session/basic password |
+| `CID_SWITCHPORTAL_TOKEN` | empty | empty | optional Bearer key |
+| `CID_SWITCHPORTAL_PER_PAGE` | `100` | `100` | page size (max 100) |
+| `CID_SWITCHPORTAL_DIRECTION` | `outbound` | `outbound` | direction |
+| `CID_SWITCHPORTAL_CUSTOMER_ID` | empty | **empty (all)** | optional customer scope |
+| `CID_SWITCHPORTAL_ANI_FIELD` | `src_number` | `src_number` | ANI field |
+| `CID_SWITCHPORTAL_RECORDS_KEY` | `rows` | `rows` | records key |
+| `CID_CDR_PATH_WIRELESS` | empty (template: path) | path | source path |
+| `CID_CDR_PATH_DNO` | empty (template: path) | path | source path |
+| `CID_CDR_PATH_YOUMAIL` | empty (template: path) | path | source path |
+| `CID_CDR_PATH_PRIORITY` | empty (template: path) | path | source path |
+| `CID_CDR_SYNC_HOUR_UTC` | `7` | `7` | daily hour |
+| `CID_CDR_SYNC_DEADLINE_MINUTES` | `60` | `60` | load-pause deadline |
+| `CID_CDR_CATCHUP_DAYS` | `7` | **30** | backfill/retry window |
+| `CID_CDR_RETRY_MINUTES` | `15` | `15` | transient retry delay |
+| `CID_CDR_RETRY_ATTEMPTS` | `3` | `3` | retries per run |
+| `CID_CDR_RUN_MAX_MINUTES` | `180` | `180` | hard run bound |
+| `CID_CDR_MAX_PAGES` | `10000` | `10000` | hard page bound |
+| `CID_CDR_MAX_INVALID_RATIO` | `0.5` | `0.5` | schema-drift guard |
+| `CID_MAX_GENERATE_ATTEMPTS` | `50` | `50` | resample budget |
+
+- Production secrets live in `/etc/callerid-api.env` (mode `600`); never commit or print them.
+- `.env` is local-development only and is loaded only with `CID_LOAD_DOTENV=1`; it is excluded
+  from deploy.
+- `run.sh` / `run.bat` set `CID_LOAD_DOTENV=1` for local dev.
+- The production env was backed up before the smartAPI edits:
+  `/etc/callerid-api.env.pre-smartapi-<timestamp>`.
+
+### 9.2 Production systemd
+
+- `Nice=5`, `CPUWeight=100` (the in-process gate is the real control).
+- `UMask=0077`; DB/WAL are `600`, owned by `callerid`.
+- `NoNewPrivileges`, `ProtectSystem=strict`, `ProtectHome`, `PrivateTmp`,
+  `ProtectKernel*`, `RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX`,
+  `CapabilityBoundingSet=`, `TimeoutStartSec=5min`, `TimeoutStopSec=30s`.
+- `ExecStart=/opt/callerid-api/venv/bin/python -m callerid.app`, single worker.
+
+### 9.3 Nginx / TLS
+
+- Domain `cidapi.autovoiceintegration.com`; certbot-managed TLS; HSTS.
+- `X-Forwarded-For` overwritten with `$remote_addr`; Cloudflare real-IP snippet.
+- Access log format `cid_redacted` logs method + `$uri` + status only; **no query string**, so
+  the caller's `cid` is not logged.
+- `/health` access-log off.
+- Static template: `deploy/nginx-callerid-api.conf`; the deploy script generates the live file.
+- App rate limiting and nginx `limit_req` are currently off to match the owner's choice.
+
+### 9.4 Backups / cron
+
+- Daily 03:15: `/opt/callerid-api/deploy/backup.sh` (sources `/etc/callerid-api.env`, honors
+  `CID_DB_PATH`, uses `sqlite3 .backup`, gzip, mode `600`, 14-day rotation).
+- Growth report 04:00; monthly vacuum 04:30 on day 1.
+- Pre-migration backups are in `/var/backups/callerid-api/`, mode `600`.
+- Restore: stop service, gunzip to `CID_DB_PATH`, remove `-wal`/`-shm`, chown `callerid`,
+  chmod `600`, start.
 
 ---
 
-## 14. Commands
+## 10. Deployment / operations
+
+### One-shot deploy
 
 ```bash
-pip install -r requirements-dev.txt
-python -m pytest tests -q
-ruff check callerid tests
-python -m callerid.app            # dev server, single worker
-
-# backup before the automatic startup migration (linux_deploy.sh does this)
-sqlite3 DB '.backup /var/backups/callerid-api/pre-migration.db'
-
-# verify the live portal shape without writing
-python -m callerid.jobs.cdr_sync --env-file /etc/callerid-api.env \
-    --source wireless --day YYYY-MM-DD
+cd /root/DummE_CID_API
+sudo AUTH_REQUIRED=false RATE_LIMIT_ENABLED=false bash linux_deploy.sh
 ```
 
-## 15. Implementation status (smartAPI)
+The script:
 
-- [x] Flags model + `numbers`/`job_runs` schema + legacy migration (keyset, idempotent,
-  verified, duplicate-merging).
-- [x] In-memory `BlockIndex`, bounded buffer, DB-free `/generate`.
-- [x] Load gate 75/60 @ 1s, worker priority/block skip, OR-only filing.
-- [x] `requests` SwitchPortal client (session login, Bearer/Basic fallback), resumable CDR
-  sync, daily scheduler, startup catch-up, pinned page size, retries, hard run bounds,
-  fail-loud schema checks.
-- [x] Deploy hardening: pre-migration backup, `TimeoutStartSec`, `.env` excluded, rollback doc.
-- [x] Real portal URL/paths, session login, `rows` envelope, `src_number` ANI; full-day
-  all-source sync verified in a temp DB: 21,786 unique rows, all four sources `done` (168.9s).
-- [x] Production-DB migration rehearsed on a `.backup` copy: 873,774 rows migrated in 26.6s,
-  0 invalid, 20,970 blocked loaded into the index.
-- [x] Indicative load test: sequential 1,000 requests p50 3.2ms / p99 16.2ms; 5,000 requests at
-  concurrency 20 = 231 rps, p99 311ms (Python client, auth/rate limit off).
-- [x] Deployed to production on 2026-12-10: 901,364-row migration, health OK, TLS active,
-  nginx access logs redacted, pre-migration backup retained.
-- [x] First production CDR catch-up: 2026-12-08 and 2026-12-09, all four sources `done`
-  (56,766 rows seen); blocked index 53,768; priority 10,445.
-- [ ] Enable `CID_API_KEY_REQUIRED` and `CID_RATE_LIMIT_ENABLED` (owner deferred; currently
-  matching the previous production behavior).
-- [ ] Agree the target RPS/p99 and compare against a production baseline.
-- [x] Pushed `smartAPI` to origin; CI runs on the branch.
+1. Checks root, repo, Python ≥3.11.
+2. Stops `callerid-api`.
+3. Rsyncs code excluding `.env`, `.venv`, `.git`, caches.
+4. Rebuilds the venv and installs pinned requirements.
+5. Preserves the existing `/etc/callerid-api.env`.
+6. Installs the systemd unit; chmods DB/WAL `600`.
+7. Takes a pre-migration `.backup` snapshot.
+8. Restarts; the app migrates if needed, loads the block index, starts the worker/CDR scheduler.
+9. Waits up to 180s for `/health`; prints migrated counts; fails with restore guidance.
+10. Regenerates nginx config (rate limit follows env), certbot/TLS, installs crons.
 
-## 16. Guardrails
+`AUTH_REQUIRED` / `RATE_LIMIT_ENABLED` default to **true** for new installs; the current host was
+deployed with **false** per the owner's choice. The script now reads
+`CID_RATE_LIMIT_ENABLED` from the env file for nginx, so app and nginx stay aligned.
 
-- Branch is `smartAPI`. Do not force-push or rewrite `main`.
+### Commands
+
+```bash
+systemctl status callerid-api
+journalctl -u callerid-api -f
+curl -s http://127.0.0.1:5002/health
+curl -s https://cidapi.autovoiceintegration.com/health
+curl -s http://127.0.0.1:5002/stats
+sqlite3 /var/lib/callerid-api/callerid.db \
+  "SELECT day,source,status,last_page,rows_seen,rows_imported FROM job_runs ORDER BY day,source;"
+```
+
+### CDR dry-run (one page, no DB writes)
+
+```bash
+python -m callerid.jobs.cdr_sync --env-file /etc/callerid-api.env \
+  --source wireless --day YYYY-MM-DD
+```
+
+It prints row count, field names, valid/invalid ANI count, and a masked first ANI. No values.
+
+### Enable auth + rate limiting later
+
+```bash
+sudo sed -i 's/^CID_API_KEY_REQUIRED=.*/CID_API_KEY_REQUIRED=true/' /etc/callerid-api.env
+sudo sed -i 's/^CID_RATE_LIMIT_ENABLED=.*/CID_RATE_LIMIT_ENABLED=true/' /etc/callerid-api.env
+# optional: raise CID_RATE_LIMIT_RPS
+sudo AUTH_REQUIRED=true RATE_LIMIT_ENABLED=true bash linux_deploy.sh
+```
+
+Clients then send `X-API-Key`. Retrieve the key from `/etc/callerid-api.env`; never print it.
+
+### Rollback
+
+- Pre-migration backup: `/var/backups/callerid-api/pre-migration-*.db`.
+- Daily backups: `/var/backups/callerid-api/callerid-*.db.gz`.
+- Stop the service, restore with `sqlite3 ... ".restore 'backup.db'"` or gunzip, remove
+  WAL/SHM, chown/chmod, start.
+- Old code can be redeployed from git; the DB schema is backward-compatible only through the
+  legacy table, so restore the DB backup if rolling back the migration.
+
+---
+
+## 11. Verification evidence
+
+### Automated
+
+- `python -m pytest tests -q` → **178 passed**
+- `ruff check callerid tests` → clean
+- CI matrix: Python 3.11–3.14; branch `smartAPI` included
+
+### Live CDR
+
+- Full-day temp sync (2026-12-08): 21,786 unique rows, 168.9s, all four sources `done`
+- Production catch-up:
+  - 2026-12-08: wireless 12,557; dno 5,649; youmail 17; priority 5,210
+  - 2026-12-09: wireless 11,539; dno 5,791; youmail 11; priority 5,992
+- 30-day all-customer backfill currently running (see §2)
+
+### Migration
+
+- Rehearsed on a `.backup` copy: 873,774 rows in 26.6s, 0 invalid, 20,970 blocked
+- Production: 901,364 rows migrated in ~27s, 0 invalid; `numbers == legacy` at cutover
+
+### Load (indicative; no production baseline/target agreed)
+
+- Sequential 1,000 requests: p50 3.2ms, p95 8.4ms, p99 16.2ms
+- 5,000 requests at concurrency 20: 231 rps, p50 65ms, p99 311ms, 0 errors
+- Python `httpx` client on the same host; auth/rate limit off
+
+### Deployment smoke
+
+- `/health` 200 (GET/HEAD); `/generate` 200; `/stats` 200
+- Migration counts, TLS, HSTS, redacted access logs, backups, crons verified
+- `wireless`/`dno`/`youmail`/`priority` all imported live
+
+---
+
+## 12. Remaining work / open decisions
+
+### P0 — finish the current backfill
+
+- [ ] Wait for all **124** `job_runs` rows for 2026-11-09 → 2026-12-09 to reach `done`.
+- [ ] Verify total rows, blocked index, priority count, and that no job is `failed/partial`.
+- [ ] Check `/health`, `/generate`, and logs after completion.
+- [ ] Lower `CID_CDR_CATCHUP_DAYS` from 30 to 7 (or keep 30 for outage resilience).
+- [ ] Confirm today's 2026-12-10 import at 2026-12-11 07:00 UTC.
+
+### P0 — security decision deferred by owner
+
+- [ ] Enable `CID_API_KEY_REQUIRED=true` and `CID_RATE_LIMIT_ENABLED=true` when clients can send
+  `X-API-Key`; currently `/generate` and `/stats` are public.
+- [ ] Agree the per-IP rate (currently 10 rps if enabled; nginx 20 rps when enabled).
+- [ ] Distribute the existing key from `/etc/callerid-api.env`.
+
+### P1 — scope and scale
+
+- [ ] Decide **all customers vs customer 204**. Current production is all customers.
+  - Customer 204 over 2026-11-29 → 2026-12-10 is only 79 wireless / 56 DNO / 0 YouMail / 237
+    priority.
+  - If switching to 204 only, the existing all-customer flags remain (OR-only). A one-time
+    cleanup of `WIRELESS|DNO|YOUMAIL|PRIORITY` + reseed would be needed for strict scope.
+  - If switching, set `CID_SWITCHPORTAL_CUSTOMER_ID=204`; job key becomes `cdr_sync:c204`.
+- [ ] Agree a target RPS/p99 and capture a production baseline.
+- [ ] Monitor `blocked_index` (53,768 before backfill; wireless adds ~12k/day). Plan the
+  `roaring`/Bloom migration as it approaches 4M.
+- [ ] Monitor DB growth (~23k CDR rows/day); watch disk/backups.
+- [ ] Check GitHub Actions result for `smartAPI` (CI is configured; `gh` was not available on
+  the host).
+
+### P2 — cleanup
+
+- [ ] After one release, drop `number_registry_legacy` (901,364 rows, ~half the DB size).
+- [ ] Periodically run `deploy/vacuum.sh` / `db-growth.sh` (crons installed).
+- [ ] Add a target/baseline load test command to CI or the runbook.
+- [ ] Consider an admin/CLI view of `job_runs` (currently sqlite/journal).
+- [ ] If exact arbitrary-range backfills are needed later, add an **in-process** one-shot
+  (not a separate process) so the live block index is updated.
+
+### Known limitations
+
+- Portal session cookies expire; the client re-logs in once on 401/403. A hard auth failure
+  marks the source failed and retries per policy.
+- A non-empty page with no valid ANIs fails the run; check `CID_SWITCHPORTAL_ANI_FIELD` /
+  `CID_SWITCHPORTAL_RECORDS_KEY`.
+- `per_page` > 100 is rejected by Settings; the portal caps at 100 anyway.
+- Today's data is not backfilled until the next daily run.
+- The block index is in-process; a separate backfill process cannot update the serving index.
+- Empty portal days (e.g., wireless on 2026-11-09) are marked `done` with 0 rows.
+- `number_registry_legacy` doubles DB size until dropped.
+- Auth/rate limit off means `/stats` and `/generate` are public.
+
+---
+
+## 13. Test plan (current)
+
+- `tests/test_flags.py` — bit values, precedence, OR-only.
+- `tests/test_generator.py` — RangeTable state bias, uniform sampling, exhaustion.
+- `tests/test_block_index.py` — add/contains/rebuild, no removal.
+- `tests/test_buffer.py` — flush, drop-on-full, shutdown, stop accepting.
+- `tests/test_storage.py` — migration mapping/duplicates, partial-index claim, priority/block
+  exclusion, stuck-row resolution, job resume/pinning, schema indexes.
+- `tests/test_cdr_sync.py` — window/pagination, pinned page size, idempotency, invalid ANI,
+  fail-loud schema drift, catch-up, retries, bounds, priority, customer scope.
+- `tests/test_switchportal.py` — session login, relogin, query params, customer filter,
+  envelope extraction, redacted errors.
+- `tests/test_settings.py` — dotenv opt-in, CDR auth-mode gate.
+- `tests/test_app.py` — DB-free hot path, health GET/HEAD, list predicates, `/priority`,
+  buffer stats, blocked index.
+- `tests/test_checker.py` — classification, retries, priority/block skip, CPU-only gate.
+- `tests/test_cli.py` — list queries.
+- `tests/test_security.py` — auth/rate-limit security.
+
+---
+
+## 14. Key commits / chronology
+
+| Commit | Purpose |
+|---|---|
+| `522ed2d` | Baseline smartAPI implementation (flags, DB-free hot path, CDR sync) |
+| `7e5696e` | Pin page size across resumed runs |
+| `53c494f` | Startup catch-up, CPU-only gate, run/page bounds |
+| `16b8430` | Fail loudly on portal schema drift; per-run counters; dry-run |
+| `7432fca` | Resolve no-check rows instead of re-queueing |
+| `e77a736` | Exclusive lists, `/priority`, buffer stats, index fixes |
+| `9cf2be1` | Deploy hardening, dotenv opt-in, redacted portal errors |
+| `3b434d4` | Reconcile contract/docs |
+| `09582f8` | Session login, live `rows`/`src_number` fields |
+| `1fd506d` | Production hardening, CDR retries, auth/rate defaults |
+| `f3e4086` | HEAD support on health endpoints |
+| `54729cd` | Customer scoping + `per_page=100` |
+| (docs) | Production deployment/status updates |
+
+Production is running the `54729cd` code; this `AGENTS.md` update is docs-only. The same file
+is copied to `/opt/callerid-api/AGENTS.md` after updates.
+
+---
+
+## 15. Guardrails for the next agent
+
+- Branch is `smartAPI`; do not force-push or rewrite `main`.
+- Keep one process, `workers=1`; never introduce multi-instance in-memory state.
 - Do not edit `vendor/did_intel/`; treat it as third-party.
-- Never guess external URLs, credentials, or API schemas. Ask or read local docs.
-- Keep the single-worker constraint: no in-memory state that assumes multiple processes.
-- Prefer small, reviewable commits; one build step per commit.
-- `.env` is dev-only (`CID_LOAD_DOTENV=1`) and must never be deployed; production config lives
-  in `/etc/callerid-api.env`.
+- Never guess external URLs, credentials, schemas, or portal paths. The verified contract is
+  in §8.1.
+- Never log portal passwords, tokens, cookies, API keys, or query strings.
+- Flags are OR-only; do not add normal code that clears them. A one-time operator correction
+  requires an explicit decision, backup, and index rebuild.
+- Do not deploy a separate CDR backfill process against the live DB without a plan to refresh
+  the serving block index; prefer in-process catch-up.
+- Keep `/generate` database-free.
+- Keep tests and `ruff` green; one reviewable commit per change.
+- Update this file when behavior, production config, or remaining work changes.
+- `.env` is dev-only (`CID_LOAD_DOTENV=1`); production config lives in
+  `/etc/callerid-api.env`.
+
+---
+
+## 16. Open questions (owner)
+
+1. **Auth/rate limit:** when should `CID_API_KEY_REQUIRED` and `CID_RATE_LIMIT_ENABLED` be turned
+   on? Current state is off by explicit choice.
+2. **Customer scope:** keep all customers, or switch to `customer_id=204` (and if so, perform a
+   one-time CDR-flag cleanup + 30-day reseed)?
+3. **Target RPS/p99:** what load target should be guaranteed? Current indicative test is
+   231 rps / p99 311ms at concurrency 20; sequential p99 16.2ms.
+4. **Catch-up window after seeding:** leave 30 (resilient) or lower to 7/1?
+5. **Legacy table:** when may `number_registry_legacy` be dropped?
+6. **Scale threshold:** confirm the trigger for moving the block index to roaring/Bloom
+   (contract says ~4–5M; current ~54k before backfill).
+7. **Customer 204 data:** if switching scope, is clearing the current all-customer CDR flags
+   acceptable? It is the only way to get strict 204-only lists because flags are OR-only.
+
+---
+
+*End of current contract. Update the status table, backfill progress, and remaining-work
+checklist whenever the production state changes.*
