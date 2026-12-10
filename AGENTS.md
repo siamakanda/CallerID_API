@@ -2,8 +2,8 @@
 
 **Last updated:** 2026-12-10 (UTC)
 **Branch:** `smartAPI` (pushed to `origin`; CI runs on this branch)
-**Status:** **LIVE in production.** Core engine, flags, CDR sync, migration, and deployment are
-complete. A **30-day all-customer CDR backfill is currently running** in-process.
+**Status:** **LIVE in production.** Core engine, flags, CDR sync, migration, deployment, and
+the **30-day all-customer CDR backfill** are complete.
 **Production:** `https://cidapi.autovoiceintegration.com`
 
 This file is the implementation contract, production runbook, and current status record. Read it
@@ -66,48 +66,40 @@ The service exists to generate caller-ID numbers for an outbound calling engine:
 | Rate limiting | **DISABLED** (`CID_RATE_LIMIT_ENABLED=false`) — owner deferred |
 | Nginx rate limit | Disabled to match the app |
 | TLS | Active (Let's Encrypt), HSTS enabled |
-| DB | `/var/lib/callerid-api/callerid.db`, SQLite WAL, mode `600`, ~310MB before backfill |
+| DB | `/var/lib/callerid-api/callerid.db`, SQLite WAL, mode `600`, **338MB** |
 | Migration | Complete: 901,364 legacy rows migrated, 0 invalid |
-| Current rows | ~942k before the 30-day backfill; growing |
+| Current rows | **1,280,327** (after the 30-day backfill) |
 | Legacy table | `number_registry_legacy` retained (901,364 rows) |
-| Blocked index | 53,768 before the backfill; loaded in ~0.02s |
+| Blocked index | **313,407** (blocked rows, in memory); 88,435 Priority |
 | CDR scope | **All customers** (`CID_SWITCHPORTAL_CUSTOMER_ID` empty) |
 | CDR page size | **100** (portal max), pinned per run |
 | CDR catch-up | **30 days** (31 dates including the previous day) |
 | Auth mode | Session login with portal username/password |
-| Backfill | **RUNNING**: Nov 9 → Dec 9, 2026 (today Dec 10 excluded) |
+| Backfill | **COMPLETE** 2026-12-10 16:04 UTC: 124/124 jobs, 487,798 rows, 0 invalid |
 | Backups | Pre-migration snapshots + daily 03:15 cron; all `600` |
 | Logs | journald; nginx access log is redacted (`$uri`, no query string) |
 | Branch | `smartAPI` pushed; CI configured for `main` and `smartAPI` |
 
-### Current backfill progress
+### 30-day backfill (complete)
 
-Started 2026-12-10 ~15:22 UTC after a fresh backup and restart.
+Started 2026-12-10 ~15:22 UTC after a fresh backup and restart; completed 16:04 UTC.
 
-- Window: **2026-11-09 → 2026-12-09** (last 30 complete days; today is left for the daily run)
+- Window: **2026-11-09 → 2026-12-09** (last 30 complete days; today Dec 10 excluded)
 - Scope: **all customers**
-- Expected completion rows in `job_runs`: **124** (31 days × 4 sources)
-- Snapshot at 15:28 UTC: **16 done + 1 running**; Nov 11 wireless page 84 (8,400 rows)
-- Rate/estimate: roughly 40–90 minutes for ~700k rows / ~7k requests
-- Service remains healthy during the backfill; block index updates per imported page
-- `wireless` for 2026-11-09 returned 0 rows and was marked done; this appears to be an empty
-  portal day, not an error. Empty days are valid and complete.
+- Result: **124/124 `job_runs` done** (31 days × 4 sources), **487,798 rows seen/imported**,
+  **0 invalid**, no `failed`/`partial` rows, no errors
+- Final DB: **1,280,327 numbers**, 338MB; **313,407 blocked**, **88,435 Priority**
+- Duration: ~42 minutes; service stayed healthy; block index updated in-process
+- `wireless` for 2026-11-09 returned 0 rows and was marked done; this is an empty portal day,
+  not an error. Empty days are valid and complete.
 
-Monitor:
-
-```bash
-watch -n 30 "sqlite3 /var/lib/callerid-api/callerid.db \
-  \"SELECT day, source, status, last_page, rows_seen, rows_imported \
-    FROM job_runs WHERE day >= '2026-11-09' ORDER BY day, source;\""
-```
-
-Completion count:
+Reference monitor commands:
 
 ```bash
 sqlite3 /var/lib/callerid-api/callerid.db \
- "SELECT COUNT(*) FROM job_runs \
-  WHERE day BETWEEN '2026-11-09' AND '2026-12-09' AND status='done';"
-# target: 124
+ "SELECT status, COUNT(*) FROM job_runs \
+  WHERE day BETWEEN '2026-11-09' AND '2026-12-09' GROUP BY status;"
+# expect: done|124
 ```
 
 Today's **2026-12-10** CDRs will be imported by the daily run at **2026-12-11 07:00 UTC**.
@@ -518,7 +510,7 @@ Clients then send `X-API-Key`. Retrieve the key from `/etc/callerid-api.env`; ne
 - Production catch-up:
   - 2026-12-08: wireless 12,557; dno 5,649; youmail 17; priority 5,210
   - 2026-12-09: wireless 11,539; dno 5,791; youmail 11; priority 5,992
-- 30-day all-customer backfill currently running (see §2)
+- 30-day all-customer backfill (2026-12-10): 487,798 rows imported, 0 invalid, all 124 job rows done
 
 ### Migration
 
@@ -541,12 +533,12 @@ Clients then send `X-API-Key`. Retrieve the key from `/etc/callerid-api.env`; ne
 
 ## 12. Remaining work / open decisions
 
-### P0 — finish the current backfill
+### P0 — backfill follow-up
 
-- [ ] Wait for all **124** `job_runs` rows for 2026-11-09 → 2026-12-09 to reach `done`.
-- [ ] Verify total rows, blocked index, priority count, and that no job is `failed/partial`.
-- [ ] Check `/health`, `/generate`, and logs after completion.
-- [ ] Lower `CID_CDR_CATCHUP_DAYS` from 30 to 7 (or keep 30 for outage resilience).
+- [x] Wait for all **124** `job_runs` rows for 2026-11-09 → 2026-12-09 to reach `done`.
+- [x] Verify total rows, blocked index, priority count, and that no job is `failed/partial`.
+- [x] Check `/health`, `/generate`, and logs after completion.
+- [ ] Decide whether to lower `CID_CDR_CATCHUP_DAYS` from 30 to 7 (or keep 30 for resilience).
 - [ ] Confirm today's 2026-12-10 import at 2026-12-11 07:00 UTC.
 
 ### P0 — security decision deferred by owner
@@ -565,9 +557,9 @@ Clients then send `X-API-Key`. Retrieve the key from `/etc/callerid-api.env`; ne
     cleanup of `WIRELESS|DNO|YOUMAIL|PRIORITY` + reseed would be needed for strict scope.
   - If switching, set `CID_SWITCHPORTAL_CUSTOMER_ID=204`; job key becomes `cdr_sync:c204`.
 - [ ] Agree a target RPS/p99 and capture a production baseline.
-- [ ] Monitor `blocked_index` (53,768 before backfill; wireless adds ~12k/day). Plan the
-  `roaring`/Bloom migration as it approaches 4M.
-- [ ] Monitor DB growth (~23k CDR rows/day); watch disk/backups.
+- [ ] Monitor `blocked_index` (313,407 now; ~16k CDR rows/day, ~10k new blocked/day). Plan
+  the `roaring`/Bloom migration as it approaches 4M.
+- [ ] Monitor DB growth (338MB now; ~16k CDR rows/day); watch disk/backups.
 - [ ] Check GitHub Actions result for `smartAPI` (CI is configured; `gh` was not available on
   the host).
 
@@ -670,11 +662,11 @@ is copied to `/opt/callerid-api/AGENTS.md` after updates.
 4. **Catch-up window after seeding:** leave 30 (resilient) or lower to 7/1?
 5. **Legacy table:** when may `number_registry_legacy` be dropped?
 6. **Scale threshold:** confirm the trigger for moving the block index to roaring/Bloom
-   (contract says ~4–5M; current ~54k before backfill).
+   (contract says ~4–5M; current 313k).
 7. **Customer 204 data:** if switching scope, is clearing the current all-customer CDR flags
    acceptable? It is the only way to get strict 204-only lists because flags are OR-only.
 
 ---
 
-*End of current contract. Update the status table, backfill progress, and remaining-work
-checklist whenever the production state changes.*
+*End of current contract. Update the status table and remaining-work checklist whenever the
+production state changes.*
