@@ -231,6 +231,12 @@ mkdir -p /etc/nginx/snippets
     echo "real_ip_header CF-Connecting-IP;"
 } > /etc/nginx/snippets/cloudflare-realip.conf
 
+# Match nginx to the application setting that is actually in the env file.
+ENV_RATE_LIMIT="$(grep -E '^CID_RATE_LIMIT_ENABLED=' "$ENV_FILE" 2>/dev/null | tail -1 | cut -d= -f2- || true)"
+if [[ -n "$ENV_RATE_LIMIT" ]]; then
+    RATE_LIMIT_ENABLED="$ENV_RATE_LIMIT"
+fi
+
 if [[ "$RATE_LIMIT_ENABLED" == "true" ]]; then
     LIMIT_ZONE="limit_req_zone \$binary_remote_addr zone=${SERVICE_NAME}:10m rate=20r/s;"
     LIMIT_REQ="        limit_req zone=${SERVICE_NAME} burst=40 nodelay;
