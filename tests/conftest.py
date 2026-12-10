@@ -2,9 +2,23 @@
 
 from __future__ import annotations
 
+import socket
+
 import pytest
 
 from callerid.settings import Settings
+
+
+@pytest.fixture(autouse=True)
+def _block_network(monkeypatch):
+    """Fail fast if a test ever tries to open a real TCP connection."""
+
+    def deny(*_args, **_kwargs):
+        raise RuntimeError("network access is disabled in tests")
+
+    monkeypatch.setattr(socket.socket, "connect", deny)
+    monkeypatch.setattr(socket.socket, "connect_ex", deny)
+    monkeypatch.setattr(socket, "create_connection", deny)
 
 
 @pytest.fixture

@@ -8,6 +8,14 @@
 # Env overrides: CID_DB_PATH, WARN_SIZE_MB (default 5120 = 5 GB), WARN_DISK_PCT (default 15).
 set -euo pipefail
 
+ENV_FILE="${ENV_FILE:-/etc/callerid-api.env}"
+if [[ -f "$ENV_FILE" ]]; then
+    set -a
+    # shellcheck disable=SC1090
+    source "$ENV_FILE"
+    set +a
+fi
+
 DB="${CID_DB_PATH:-/var/lib/callerid-api/callerid.db}"
 WARN_SIZE_MB="${WARN_SIZE_MB:-5120}"
 WARN_DISK_PCT="${WARN_DISK_PCT:-15}"
@@ -20,9 +28,9 @@ fi
 q() { sqlite3 "$DB" "$1"; }
 
 now="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-rows="$(q "SELECT COUNT(*) FROM number_registry;")"
-added_24h="$(q "SELECT COUNT(*) FROM number_registry WHERE created_at >= strftime('%s','now')-86400;")"
-added_prev="$(q "SELECT COUNT(*) FROM number_registry WHERE created_at >= strftime('%s','now')-172800 AND created_at < strftime('%s','now')-86400;")"
+rows="$(q "SELECT COUNT(*) FROM numbers;")"
+added_24h="$(q "SELECT COUNT(*) FROM numbers WHERE created_at >= strftime('%s','now')-86400;")"
+added_prev="$(q "SELECT COUNT(*) FROM numbers WHERE created_at >= strftime('%s','now')-172800 AND created_at < strftime('%s','now')-86400;")"
 size="$(stat -c %s "$DB")"
 wal="$(stat -c %s "$DB-wal" 2>/dev/null || echo 0)"
 total=$((size + wal))
@@ -30,7 +38,7 @@ total_mb=$((total / 1024 / 1024))
 bpr=$(( rows > 0 ? total / rows : 0 ))
 disk_pct="$(df --output=pcent "$(dirname "$DB")" | tail -1 | tr -dc '0-9')"
 disk_avail="$(df -h --output=avail "$(dirname "$DB")" | tail -1 | tr -d ' ')"
-statuses="$(q "SELECT group_concat(status || '=' || n, ' ') FROM (SELECT status, COUNT(*) n FROM number_registry GROUP BY status);")"
+statuses="$(q "SELECT group_concat(state || '=' || n, ' ') FROM (SELECT state, COUNT(*) n FROM numbers GROUP BY state);")"
 
 echo "[$now] rows=$rows added_24h=$added_24h added_prev24h=$added_prev total=${total_mb}MB (db=$((size/1024/1024))MB wal=$((wal/1024/1024))MB) bytes_per_row=$bpr disk_used=${disk_pct}% disk_avail=$disk_avail"
 echo "  status: $statuses"

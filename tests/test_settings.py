@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import os
 
+import pytest
+
 from callerid import settings as settings_module
 
 
@@ -39,3 +41,26 @@ def test_dotenv_requires_explicit_opt_in(tmp_path, monkeypatch):
     monkeypatch.setenv("CID_LOAD_DOTENV", "1")
     settings_module._load_dotenv()
     assert os.environ["CID_DOTENV_TEST"] == "1"
+
+
+def test_loader_defaults_match_the_portal_contract(monkeypatch):
+    for name in (
+        "CID_LOAD_DOTENV",
+        "CID_SWITCHPORTAL_AUTH",
+        "CID_SWITCHPORTAL_ANI_FIELD",
+        "CID_SWITCHPORTAL_RECORDS_KEY",
+    ):
+        monkeypatch.delenv(name, raising=False)
+
+    settings = settings_module.load_settings()
+
+    assert settings.switchportal_auth == "session"
+    assert settings.switchportal_ani_field == "src_number"
+    assert settings.switchportal_records_key == "rows"
+
+
+def test_invalid_boolean_is_rejected(monkeypatch):
+    monkeypatch.setenv("CID_API_KEY_REQUIRED", "ture")
+
+    with pytest.raises(ValueError):
+        settings_module.load_settings()

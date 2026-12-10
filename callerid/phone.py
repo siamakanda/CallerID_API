@@ -25,6 +25,14 @@ def digits_only(raw: object) -> str:
     return "".join(ch for ch in str(raw) if ch.isdigit())
 
 
+def mask(raw: object) -> str:
+    """Mask all but the last four digits, for logs and error messages."""
+    digits = digits_only(raw)
+    if not digits:
+        return "<no-digits>"
+    return "*" * max(0, len(digits) - 4) + digits[-4:]
+
+
 def normalize_cid(raw: object) -> str:
     """Strip non-digits, drop a leading country code, and require exactly 10 digits."""
     national = digits_only(raw)

@@ -13,7 +13,8 @@ from callerid.statuses import ALL
 LIST_KINDS = frozenset({"whitelisted", "excluded", "pending", "checking", "failed", "priority"})
 
 # Membership is exclusive: a row that is already blocked or Priority is not "pending work".
-_LIST_SQL = {
+# Shared with the read-only CLI so the two can never disagree.
+LIST_PREDICATES = {
     "whitelisted": f"(flags & {ALLOWED}) != 0 AND (flags & {BLOCK_MASK}) = 0",
     "excluded": f"(flags & {BLOCK_MASK}) != 0",
     "pending": f"state = 'pending' AND (flags & {NO_CHECK_MASK}) = 0",
@@ -73,12 +74,6 @@ class ReportRepository:
         row = await self.db.fetch_one("SELECT COUNT(*) FROM numbers")
         return row[0] if row else 0
 
-    async def blocked_count(self) -> int:
-        row = await self.db.fetch_one(
-            f"SELECT COUNT(*) FROM numbers WHERE (flags & {BLOCK_MASK}) != 0"
-        )
-        return row[0] if row else 0
-
     async def list_numbers(
         self, kind: str, limit: int = 100, offset: int = 0
     ) -> list[dict[str, Any]]:
@@ -88,7 +83,7 @@ class ReportRepository:
         rows = await self.db.fetch_all(
             f"""
             SELECT number FROM numbers
-            WHERE {_LIST_SQL[kind]}
+            WHERE {LIST_PREDICATES[kind]}
             ORDER BY updated_at DESC
             LIMIT ? OFFSET ?
             """,
@@ -97,9 +92,9 @@ class ReportRepository:
         return [{"phone_number": format_national(row[0])} for row in rows]
 
     async def ping(self) -> bool:
-        """Cheap liveness probe that actually touches the database."""
+        """Cheap liveness probe that actually reads the numbers table."""
         try:
-            row = await self.db.fetch_one("SELECT 1")
-            return bool(row and row[0] == 1)
+            await self.db.fetch_one("SELECT 1 FROM numbers LIMIT 1")
+            return True
         except Exception:  # noqa: BLE001 - any failure means "not alive"
             return False

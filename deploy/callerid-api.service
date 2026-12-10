@@ -1,8 +1,12 @@
 [Unit]
 Description=CallerID_API (number generation + load-aware reputation checker)
-Documentation=file:/opt/callerid-api/plan.md
+Documentation=file:/opt/callerid-api/AGENTS.md
 After=network-online.target
 Wants=network-online.target
+# A crash-loop should page an operator, not restart forever every 5 seconds.
+StartLimitIntervalSec=300
+StartLimitBurst=5
+OnFailure=callerid-api-alert@%p.service
 
 [Service]
 Type=simple
@@ -22,6 +26,11 @@ CPUWeight=100
 
 Restart=always
 RestartSec=5
+# Restart before memory pressure turns into host-wide OOM.
+MemoryMax=2G
+# The app sends WATCHDOG=1 every WATCHDOG_USEC/3; a wedged event loop is restarted.
+WatchdogSec=300
+NotifyAccess=main
 # Give the worker time to finish an in-flight batch and close SQLite cleanly.
 KillSignal=SIGTERM
 TimeoutStopSec=30

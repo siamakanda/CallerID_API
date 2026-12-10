@@ -76,7 +76,8 @@ class JobRepository:
                 """
                 UPDATE job_runs
                 SET per_page = ?, last_page = 0, status = ?, error = NULL,
-                    rows_seen = 0, rows_imported = 0, rows_invalid = 0, updated_at = ?
+                    rows_seen = 0, rows_imported = 0, rows_invalid = 0,
+                    page_attempts = 0, updated_at = ?
                 WHERE job = ? AND day = ? AND source = ?
                 """,
                 (per_page, RUNNING, time.time(), job, day, source),
@@ -113,6 +114,30 @@ class JobRepository:
             WHERE job = ? AND day = ? AND source = ?
             """,
             (seen, imported, invalid, time.time(), job, day, source),
+        )
+
+    async def bump_page_attempts(self, job: str, day: str, source: str) -> int:
+        """Count consecutive failures on the same page so a poison page can be skipped."""
+        await self.db.execute(
+            """
+            UPDATE job_runs SET page_attempts = page_attempts + 1, updated_at = ?
+            WHERE job = ? AND day = ? AND source = ?
+            """,
+            (time.time(), job, day, source),
+        )
+        row = await self.db.fetch_one(
+            "SELECT page_attempts FROM job_runs WHERE job = ? AND day = ? AND source = ?",
+            (job, day, source),
+        )
+        return int(row["page_attempts"]) if row else 0
+
+    async def reset_page_attempts(self, job: str, day: str, source: str) -> None:
+        await self.db.execute(
+            """
+            UPDATE job_runs SET page_attempts = 0
+            WHERE job = ? AND day = ? AND source = ?
+            """,
+            (job, day, source),
         )
 
     async def set_page(

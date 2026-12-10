@@ -26,7 +26,7 @@ from callerid.db.block_index import BlockIndex
 from callerid.db.jobs import DONE, FAILED, PARTIAL, RUNNING
 from callerid.db.registry import Registry
 from callerid.flags import BLOCK_MASK, DNO, PRIORITY, WIRELESS, YOUMAIL
-from callerid.phone import InvalidCid, to_number
+from callerid.phone import InvalidCid, mask, to_number
 from callerid.settings import Settings
 
 logger = logging.getLogger(__name__)
@@ -285,6 +285,10 @@ class CdrSyncJob:
         per_page = start.per_page
         page = start.last_page + 1
 
+        previous_signature: tuple[str, ...] | None = None
+        skipped_pages: list[int] = []
+        max_page_attempts = max(1, self.settings.cdr_retry_attempts)
+
         try:
             while True:
                 if self.monotonic() >= run_deadline:
@@ -309,52 +313,91 @@ class CdrSyncJob:
                     self.client.fetch_page, source.name, dt_from, dt_to, page, per_page
                 )
                 if not records:
+                    if skipped_pages:
+                        skipped = ", ".join(str(p) for p in skipped_pages)
+                        await self.registry.jobs.set_page(
+                            job, day, source.name, page - 1, PARTIAL
+                        )
+                        await self.registry.jobs.finish(
+                            job,
+                            day,
+                            source.name,
+                            PARTIAL,
+                            f"skipped unparseable pages {skipped}",
+                        )
+                        return "partial"
                     await self.registry.jobs.set_page(
                         job, day, source.name, page - 1, DONE
                     )
                     await self.registry.jobs.finish(job, day, source.name, DONE)
                     return "done"
 
-                numbers, invalid = normalize_records(
-                    records, self.settings.switchportal_ani_field or None
-                )
-                if not numbers:
-                    await self.registry.jobs.add_counts(
-                        job,
-                        day,
-                        source.name,
-                        seen=len(records),
-                        imported=0,
-                        invalid=invalid,
-                    )
-                    await self.registry.jobs.finish(
-                        job,
-                        day,
-                        source.name,
-                        FAILED,
-                        f"no valid ANIs on page {page} ({invalid}/{len(records)} invalid); "
-                        "check CID_SWITCHPORTAL_ANI_FIELD / response envelope",
-                    )
-                    return "failed"
-
-                ratio = invalid / len(records)
-                if ratio > self.settings.cdr_max_invalid_ratio:
-                    await self.registry.jobs.add_counts(
-                        job,
-                        day,
-                        source.name,
-                        seen=len(records),
-                        imported=0,
-                        invalid=invalid,
-                    )
+                signature = tuple(str(record) for record in records)
+                if signature == previous_signature:
+                    # A portal that ignores `page` would otherwise loop until max_pages,
+                    # re-importing the same rows. Stop and let an operator see it.
                     await self.registry.jobs.finish(
                         job,
                         day,
                         source.name,
                         PARTIAL,
-                        f"invalid ANI ratio {invalid}/{len(records)} on page {page}",
+                        f"portal did not advance past page {page}; identical payload",
                     )
                     return "partial"
+                previous_signature = signature
+
+                numbers, invalid = normalize_records(
+                    records, self.settings.switchportal_ani_field or None
+                )
+                ratio = invalid / len(records)
+                if not numbers or ratio > self.settings.cdr_max_invalid_ratio:
+                    attempts = await self.registry.jobs.bump_page_attempts(
+                        job, day, source.name
+                    )
+                    await self.registry.jobs.add_counts(
+                        job,
+                        day,
+                        source.name,
+                        seen=len(records),
+                        imported=0,
+                        invalid=invalid,
+                    )
+                    if numbers:
+                        problem = f"invalid ANI ratio {invalid}/{len(records)} on page {page}"
+                        failure_status = PARTIAL
+                    else:
+                        problem = (
+                            f"no valid ANIs on page {page} ({invalid}/{len(records)} "
+                            "invalid); check CID_SWITCHPORTAL_ANI_FIELD / response envelope"
+                        )
+                        failure_status = FAILED
+
+                    if attempts >= max_page_attempts:
+                        # A single poison page must not wedge the day forever: record the
+                        # skip, advance, and import the remaining pages.
+                        skipped_pages.append(page)
+                        logger.warning(
+                            "CDR %s %s page %d unparseable after %d attempts; skipping (%s)",
+                            source.name,
+                            day,
+                            page,
+                            attempts,
+                            problem,
+                        )
+                        await self.registry.jobs.set_page(
+                            job, day, source.name, page, PARTIAL
+                        )
+                        await self.registry.jobs.reset_page_attempts(
+                            job, day, source.name
+                        )
+                        previous_signature = None
+                        page += 1
+                        continue
+
+                    await self.registry.jobs.finish(
+                        job, day, source.name, failure_status, problem
+                    )
+                    return "failed" if failure_status == FAILED else "partial"
 
                 await self.registry.numbers.upsert_flags_many(numbers, source.flag)
                 if source.flag & BLOCK_MASK and self.block_index is not None:
@@ -371,6 +414,7 @@ class CdrSyncJob:
                 await self.registry.jobs.set_page(
                     job, day, source.name, page, RUNNING
                 )
+                await self.registry.jobs.reset_page_attempts(job, day, source.name)
                 logger.info(
                     "CDR %s %s page %d: %d numbers (%d invalid)",
                     source.name,
@@ -502,22 +546,7 @@ def main(argv: list[str] | None = None) -> int:
     day = args.day or previous_utc_day()[0]
     dt_from, dt_to = utc_day_window(day)
     per_page = args.per_page or settings.switchportal_per_page
-    mode = settings.switchportal_auth
-    client = SwitchPortalClient(
-        settings.switchportal_url,
-        settings.cdr_paths,
-        auth_mode=mode,
-        username=(
-            settings.switchportal_username if mode in ("session", "basic") else ""
-        ),
-        password=(
-            settings.switchportal_password if mode in ("session", "basic") else ""
-        ),
-        token=settings.switchportal_token if mode == "token" else "",
-        records_key=settings.switchportal_records_key,
-        direction=settings.switchportal_direction,
-        customer_id=settings.switchportal_customer_id,
-    )
+    client = SwitchPortalClient.from_settings(settings)
     try:
         records = client.fetch_page(args.source, dt_from, dt_to, args.page, per_page)
     except Exception as exc:  # noqa: BLE001 - CLI reports and exits
@@ -535,7 +564,7 @@ def main(argv: list[str] | None = None) -> int:
         )
         print(f"valid_anis={len(numbers)} invalid={invalid}")
         if numbers:
-            print(f"first_masked=******{numbers[0] % 10_000:04d}")
+            print(f"first_masked={mask(numbers[0])}")
     return 0
 
 

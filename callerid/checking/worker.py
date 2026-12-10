@@ -68,9 +68,13 @@ class BatchProcessor:
 
         number = to_number(row.phone_number)
         if decision == "whitelist":
-            await self.registry.numbers.save_verdict(number, ALLOWED, result)
+            await self.registry.numbers.save_verdict(
+                number, ALLOWED, result, claimed_at=row.claimed_at
+            )
         elif decision == "exclude":
-            await self.registry.numbers.save_verdict(number, RK_EXCLUDE, result)
+            await self.registry.numbers.save_verdict(
+                number, RK_EXCLUDE, result, claimed_at=row.claimed_at
+            )
             if self.block_index is not None:
                 self.block_index.add(number)
         else:
@@ -80,7 +84,9 @@ class BatchProcessor:
         attempts = row.attempts + 1
 
         if self.retry.exhausted(attempts):
-            await self.registry.numbers.mark_failed(row.phone_number, error, attempts)
+            await self.registry.numbers.mark_failed(
+                row.phone_number, error, attempts, claimed_at=row.claimed_at
+            )
             logger.warning(
                 "Giving up on %s after %d attempts (last error: %s)",
                 row.phone_number,
@@ -91,7 +97,11 @@ class BatchProcessor:
 
         next_at = time.time() + self.retry.delay_seconds(attempts)
         await self.registry.queue.defer(
-            row.phone_number, error=error, attempts=attempts, next_at=next_at
+            row.phone_number,
+            error=error,
+            attempts=attempts,
+            next_at=next_at,
+            claimed_at=row.claimed_at,
         )
 
 
@@ -157,7 +167,9 @@ class CheckWorker:
         active: list[PendingNumber] = []
         for row in rows:
             if flags.get(to_number(row.phone_number), 0) & NO_CHECK_MASK:
-                await self.registry.numbers.mark_done(row.phone_number)
+                await self.registry.numbers.mark_done(
+                    row.phone_number, claimed_at=row.claimed_at
+                )
             else:
                 active.append(row)
 

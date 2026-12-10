@@ -7,6 +7,7 @@ from datetime import UTC, datetime
 
 import pytest
 
+from callerid.db.block_index import BlockIndex
 from callerid.db.jobs import FAILED, PARTIAL
 from callerid.db.registry import Registry
 from callerid.flags import BLOCK_MASK, PRIORITY, WIRELESS
@@ -392,3 +393,60 @@ def test_next_run_at():
 
 def test_block_mask_covers_all_cdr_block_sources():
     assert WIRELESS & BLOCK_MASK
+
+
+async def test_cdr_updates_the_live_block_index(registry, make_settings):
+    settings = cdr_settings(make_settings)
+    client = FakeClient({"wireless": {1: [{"ani": "19138452432"}], 2: []}})
+    index = BlockIndex()
+    job = CdrSyncJob(registry, client, settings, FakeLoad(), index)
+
+    results = await job.run(now=FIXED)
+
+    assert results["wireless"] == "done"
+    assert index.contains(9138452432)
+
+
+async def test_non_advancing_portal_stops_instead_of_looping(registry, make_settings):
+    settings = cdr_settings(make_settings)
+    # A portal that ignores `page` and returns the same payload forever.
+    client = FakeClient(
+        {
+            "wireless": {
+                1: [{"ani": "9138452432"}],
+                2: [{"ani": "9138452432"}],
+                3: [],
+            }
+        }
+    )
+    job = CdrSyncJob(registry, client, settings, FakeLoad())
+
+    results = await job.run(now=FIXED)
+
+    assert results["wireless"] == "partial"
+    run = await registry.jobs.get("cdr_sync", "2026-12-08", "wireless")
+    assert "did not advance" in run["error"]
+    assert run["last_page"] == 1
+    assert [call[3] for call in client.calls] == [1, 2]
+
+
+async def test_poison_page_is_skipped_and_the_rest_imports(registry, make_settings):
+    settings = cdr_settings(make_settings, cdr_retry_attempts=1)
+    client = FakeClient(
+        {
+            "wireless": {
+                1: [{"unexpected": "value"}],
+                2: [{"ani": "9138452432"}],
+                3: [],
+            }
+        }
+    )
+    job = CdrSyncJob(registry, client, settings, FakeLoad())
+
+    results = await job.run(now=FIXED)
+
+    assert results["wireless"] == "partial"
+    run = await registry.jobs.get("cdr_sync", "2026-12-08", "wireless")
+    assert "skipped unparseable pages 1" in run["error"]
+    assert run["last_page"] == 2
+    assert (await registry.numbers.get_flags("9138452432")) & WIRELESS

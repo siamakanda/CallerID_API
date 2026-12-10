@@ -23,13 +23,15 @@ APP_PORT="${APP_PORT:-5002}"
 AUTH_REQUIRED="${AUTH_REQUIRED:-true}"
 RATE_LIMIT_ENABLED="${RATE_LIMIT_ENABLED:-true}"
 SKIP_TLS="${SKIP_TLS:-0}"
+ALLOW_PLAINTEXT="${ALLOW_PLAINTEXT:-0}"
 
 log() { printf '\n==> %s\n' "$*"; }
 warn() { printf 'WARNING: %s\n' "$*" >&2; }
 die() { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
 
-# If a deploy step fails after the service was stopped, try to bring it back.
-trap 'systemctl start "${SERVICE_NAME}.service" 2>/dev/null || true' EXIT
+# Only start the service on the success path; a failed partial deploy stays stopped.
+DEPLOY_OK=0
+trap 'if [[ "${DEPLOY_OK:-0}" -eq 1 ]]; then systemctl start "${SERVICE_NAME}.service" 2>/dev/null || true; fi' EXIT
 
 # --- preconditions -----------------------------------------------------------
 [[ ${EUID:-1} -eq 0 ]] || die "run as root: sudo bash linux_deploy.sh"
@@ -62,6 +64,9 @@ rsync -a --delete \
     --exclude '.mypy_cache' --exclude '__pycache__' --exclude '*.pyc' \
     "$SRC_DIR/" "$APP_DIR/"
 chown -R "$SERVICE_USER:$SERVICE_USER" "$APP_DIR"
+# Cron executes these as root; keep them owned by root so the service user cannot modify them.
+chown root:root "$APP_DIR"/deploy/*.sh
+chmod 755 "$APP_DIR"/deploy/*.sh
 
 # --- 4. virtualenv and dependencies -----------------------------------------
 log "Creating virtualenv and installing dependencies"
@@ -160,8 +165,11 @@ fi
 
 # --- 6. systemd unit ---------------------------------------------------------
 log "Installing systemd unit"
-sed "s#/opt/callerid-api#${APP_DIR}#g; s#/var/lib/callerid-api#${DATA_DIR}#g" \
+sed "s#/opt/callerid-api#${APP_DIR}#g; s#/var/lib/callerid-api#${DATA_DIR}#g; \
+    s#callerid-api-alert#${SERVICE_NAME}-alert#g" \
     "$APP_DIR/deploy/callerid-api.service" > "/etc/systemd/system/${SERVICE_NAME}.service"
+install -m 644 "$APP_DIR/deploy/callerid-api-alert@.service" \
+    "/etc/systemd/system/${SERVICE_NAME}-alert@.service"
 install -d "/etc/systemd/system/${SERVICE_NAME}.service.d"
 cat > "/etc/systemd/system/${SERVICE_NAME}.service.d/home.conf" <<EOF
 [Service]
@@ -310,8 +318,13 @@ else
         nginx -t && systemctl reload nginx
         echo "    HTTPS enabled"
     else
-        warn "certbot failed. $DOMAIN must resolve to this server for HTTP-01."
-        warn "HTTP is already serving; re-run once DNS is correct."
+        if [[ "$ALLOW_PLAINTEXT" == "1" ]]; then
+            warn "certbot failed; serving HTTP only because ALLOW_PLAINTEXT=1"
+        else
+            # Do not silently serve the API key and numbers over plaintext.
+            systemctl stop "${SERVICE_NAME}.service" 2>/dev/null || true
+            die "certbot failed for $DOMAIN; fix DNS or set ALLOW_PLAINTEXT=1 to serve HTTP only"
+        fi
     fi
 fi
 
@@ -339,7 +352,11 @@ PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 EOF
 chmod 644 "/etc/cron.d/${SERVICE_NAME}-growth" "/etc/cron.d/${SERVICE_NAME}-vacuum"
 
+log "Installing log rotation"
+install -m 644 "$APP_DIR/deploy/logrotate-callerid-api" "/etc/logrotate.d/${SERVICE_NAME}"
+
 # --- 10. summary -------------------------------------------------------------
+DEPLOY_OK=1
 log "Deployment complete"
 echo "    Service : ${SERVICE_NAME} ($(systemctl is-active "$SERVICE_NAME"))"
 echo "    App bind: 127.0.0.1:${APP_PORT}"

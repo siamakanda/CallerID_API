@@ -1,0 +1,6 @@
+[Unit]
+Description=Failure alert for %i
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/logger -t callerid-alert -p daemon.err "ALERT: %i failed; inspect journalctl -u %i"

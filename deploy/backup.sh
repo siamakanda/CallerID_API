@@ -37,10 +37,20 @@ TARGET="$BACKUP_DIR/callerid-$STAMP.db"
 # .backup produces a transactionally consistent copy without stopping the service.
 sqlite3 "$DB" ".backup '$TARGET'"
 chmod 600 "$TARGET"
+
+# A backup nobody verified is not a backup.
+CHECK="$(sqlite3 "$TARGET" 'PRAGMA quick_check;')"
+if [[ "$CHECK" != "ok" ]]; then
+    echo "Backup integrity check failed: $CHECK" >&2
+    rm -f "$TARGET"
+    exit 1
+fi
+
 gzip -f "$TARGET"
 chmod 600 "$TARGET.gz"
 
-# Prune old backups.
+# Prune old backups, including pre-migration snapshots from linux_deploy.sh.
 find "$BACKUP_DIR" -name 'callerid-*.db.gz' -mtime "+$KEEP_DAYS" -delete
+find "$BACKUP_DIR" -name 'pre-migration-*.db' -mtime "+$KEEP_DAYS" -delete
 
 echo "Backup written: $TARGET.gz"

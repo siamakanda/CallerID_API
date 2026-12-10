@@ -59,7 +59,8 @@ class NumberBuffer:
         self._stop.set()
         if self._task is not None:
             try:
-                await asyncio.wait_for(self._task, timeout=5.0)
+                # Draining a full queue is one commit per batch; give it room to finish.
+                await asyncio.wait_for(self._task, timeout=30.0)
             except TimeoutError:
                 remaining = self._queue.qsize()
                 if remaining:

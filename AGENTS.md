@@ -541,12 +541,15 @@ Clients then send `X-API-Key`. Retrieve the key from `/etc/callerid-api.env`; ne
 - [ ] Decide whether to lower `CID_CDR_CATCHUP_DAYS` from 30 to 7 (or keep 30 for resilience).
 - [ ] Confirm today's 2026-12-10 import at 2026-12-11 07:00 UTC.
 
-### P0 — security decision deferred by owner
+### Locked decision — no auth, no rate limiting (owner, 2026-12-10)
 
-- [ ] Enable `CID_API_KEY_REQUIRED=true` and `CID_RATE_LIMIT_ENABLED=true` when clients can send
-  `X-API-Key`; currently `/generate` and `/stats` are public.
-- [ ] Agree the per-IP rate (currently 10 rps if enabled; nginx 20 rps when enabled).
-- [ ] Distribute the existing key from `/etc/callerid-api.env`.
+- **Do not enable API-key authentication and do not enable rate limiting.** The owner does not
+  want `X-API-Key` and does not want per-IP or nginx limits. `/generate`, `/stats`, and the list
+  endpoints are intentionally public.
+- Do not propose, implement, or re-open auth/rate-limit work. The optional code may stay, but
+  production config stays `CID_API_KEY_REQUIRED=false`, `CID_RATE_LIMIT_ENABLED=false`, and no
+  `limit_req` in nginx.
+- Residual exposure is accepted by the owner and handled outside this app if needed.
 
 ### P1 — scope and scale
 
@@ -653,8 +656,8 @@ is copied to `/opt/callerid-api/AGENTS.md` after updates.
 
 ## 16. Open questions (owner)
 
-1. **Auth/rate limit:** when should `CID_API_KEY_REQUIRED` and `CID_RATE_LIMIT_ENABLED` be turned
-   on? Current state is off by explicit choice.
+1. **Auth/rate limit:** resolved — intentionally disabled by owner decision (§12 "Locked
+   decision"). Do not re-open.
 2. **Customer scope:** keep all customers, or switch to `customer_id=204` (and if so, perform a
    one-time CDR-flag cleanup + 30-day reseed)?
 3. **Target RPS/p99:** what load target should be guaranteed? Current indicative test is
@@ -665,6 +668,86 @@ is copied to `/opt/callerid-api/AGENTS.md` after updates.
    (contract says ~4–5M; current 313k).
 7. **Customer 204 data:** if switching scope, is clearing the current all-customer CDR flags
    acceptable? It is the only way to get strict 204-only lists because flags are OR-only.
+
+---
+
+## 17. Full-project review (2026-12-10)
+
+Verified at `b70624b`: `178 passed`, `ruff clean`, `/opt/callerid-api` identical to the repo.
+
+Work status (2026-12-10, live): **194 passed, 84% branch coverage, ruff clean, pip-audit
+clean**. CI: <https://github.com/simakanda/CallerID_API/actions>. The fixes are deployed and
+verified live: `/health` 200, `PRAGMA user_version=2`, `claimed_at`/`page_attempts` present,
+systemd watchdog heartbeat active, and the `OnFailure` alert unit installed.
+
+Checklist for the follow-up work. Keep this current as items land.
+
+### Skip — locked by owner
+
+- [~] **Public unauthenticated / unrate-limited API.** `/etc/callerid-api.env` has
+  `CID_API_KEY_REQUIRED=false` and `CID_RATE_LIMIT_ENABLED=false`; nginx has no `limit_req`.
+  **SKIPPED by owner: no API key, no rate limiting.** Do not implement or propose it.
+
+### P0 — correctness / serving
+
+- [x] `deploy/db-growth.sh` now queries `numbers`/`state` and sources `ENV_FILE`; verified live
+  (`rows=1,284,190`, `done/failed/pending` breakdown printed).
+- [x] `Database.rollback()` added and used by `execute`, `execute_many`, `maintain`,
+  `claim_batch`, `connect`, and `close()`.
+- [x] `load_settings()` defaults aligned to `session`/`src_number`/`rows`; `_env_bool` raises on
+  an unrecognised value. Tests added in `tests/test_settings.py`.
+- [x] CDR page loop: duplicate/non-advancing page detection; per-page `page_attempts` counter;
+  an unparseable page is skipped after `CID_CDR_RETRY_ATTEMPTS` while later pages still import.
+  Tests added. **Residual:** an empty page mid-day still means `done` — the portal exposes no
+  total in `fetch_page`; revisit if that changes. A skipped page is advanced past and is not
+  re-imported by a later resume; recovering it needs a manual `job_runs` reset or a new backfill.
+- [x] Test added for `cdr_sync` → live `BlockIndex` (`test_cdr_updates_the_live_block_index`).
+- [x] `upsert_flags_many` preserves `state`/`next_attempt_at` for an in-flight `checking` row
+  (test added).
+- [x] **Deployed the Python fixes** on 2026-12-10. Migration was rehearsed on a consistent copy
+  of the live DB first (rows unchanged, `quick_check=ok`), then rolled out with a pre-deploy
+  backup.
+
+### P1 — correctness / security hygiene
+
+- [x] Claim tokens: `numbers.claimed_at` is set on claim and every terminal write
+  (`save_verdict`/`defer`/`mark_failed`/`mark_done`) is scoped to the same claim; stale recovery
+  uses `claimed_at`. Test added.
+- [x] `add_flags_many` now updates the serving `BlockIndex` when one is wired, so the flag-write
+  path cannot leave the hot-path filter stale. Test added.
+- [x] `deploy/install.sh` generates a random key instead of the placeholder and uses
+  `cidapi.autovoiceintegration.com`.
+- [x] `linux_deploy.sh`: certbot failure is fatal (stops the service) unless
+  `ALLOW_PLAINTEXT=1`.
+- [x] `linux_deploy.sh` `EXIT` trap gated on `DEPLOY_OK`; a failed partial deploy stays stopped.
+- [x] Root cron scripts are now `root:root` (repo deploy step + live `/opt`).
+- [x] `callerid/db/buffer.py`: shutdown drain window 5 s → 30 s before counting drops.
+- [x] `callerid/db/reports.py`: `/health` reads `numbers` (`SELECT 1 FROM numbers LIMIT 1`).
+- [x] `requests` failures wrapped as sanitized `PortalError` (type name only, no URL/query).
+- [x] `callerid/http/auth.py`: key comparison uses bytes; non-ASCII header test added.
+- [x] In-flight guard is real: the middleware increments/decrements around `call_next`, so
+  `LoadMonitor.in_flight` is observable by the checker.
+- [x] `/generate` rejects `HEAD` with 405 and returns `Cache-Control: no-store` / `Vary`. Test
+  added.
+
+### P2 — ops / hardening / cleanup
+
+- [x] `logrotate` config shipped and installed (`su root syslog`); dry-run verified.
+- [x] `deploy/backup.sh`: `PRAGMA quick_check`, pre-migration retention; `deploy/restore.sh` added.
+  Off-site replication is still open.
+- [x] `deploy/callerid-api.service`: `StartLimit*`, `MemoryMax=2G`, `WatchdogSec=300`,
+  `OnFailure=` (with `callerid-api-alert@.service`), and `Documentation=AGENTS.md`.
+- [~] CI: permissions, timeout, concurrency, coverage (80% floor), and advisory `pip-audit` are
+  in; actions are still tag-pinned rather than SHA-pinned.
+- [x] Tests: no-network autouse fixture, `pytest-timeout=30`, `sleep` flake fixed, `/priority`
+  auth added, and `scraper.py`/`ScrapeResult.from_mapping` covered.
+- [x] Schema: versioned migrations (`PRAGMA user_version = 2`), partial-index predicates derived
+  from `callerid.flags`, and a streaming block-index load.
+- [x] Dead/duplicated: removed `reports.blocked_count`, `flags.has`, `statuses.TERMINAL`;
+  `cli` now imports `LIST_PREDICATES`; `SwitchPortalClient.from_settings`; shared `phone.mask`.
+- [x] Docs: root `README.md`, CI link, and `plan.md` carries a superseded banner.
+- [~] Scale: startup migration still runs before serving; the block index streams into one set
+  now, but the roaring/Bloom threshold remains a plan item.
 
 ---
 

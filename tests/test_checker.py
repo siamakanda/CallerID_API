@@ -171,10 +171,10 @@ async def test_one_bad_row_does_not_abandon_the_batch(registry, settings, monkey
 
     original = registry.numbers.save_verdict
 
-    async def boom(number, flag, result):
+    async def boom(number, flag, result, *, claimed_at=None):
         if number == NUMBER_INT:
             raise RuntimeError("simulated filing failure")
-        await original(number, flag, result)
+        await original(number, flag, result, claimed_at=claimed_at)
 
     monkeypatch.setattr(registry.numbers, "save_verdict", boom)
 

@@ -20,6 +20,8 @@ from requests.adapters import HTTPAdapter
 from requests.auth import HTTPBasicAuth
 from urllib3.util.retry import Retry
 
+from callerid.settings import Settings
+
 logger = logging.getLogger(__name__)
 
 PRIORITY_DURATION_MIN = 120
@@ -156,6 +158,23 @@ class SwitchPortalClient:
         self._session.mount("https://", adapter)
         self._session.mount("http://", adapter)
 
+    @classmethod
+    def from_settings(cls, settings: Settings) -> SwitchPortalClient:
+        """Build the client from the one configuration shape the app uses."""
+        mode = settings.switchportal_auth
+        credentials = mode in ("session", "basic")
+        return cls(
+            settings.switchportal_url,
+            settings.cdr_paths,
+            auth_mode=mode,
+            username=settings.switchportal_username if credentials else "",
+            password=settings.switchportal_password if credentials else "",
+            token=settings.switchportal_token if mode == "token" else "",
+            records_key=settings.switchportal_records_key,
+            direction=settings.switchportal_direction,
+            customer_id=settings.switchportal_customer_id,
+        )
+
     def _login(self) -> None:
         """Create the portal session cookie if using username/password auth."""
         if self._auth_mode != "session" or self._logged_in:
@@ -165,12 +184,16 @@ class SwitchPortalClient:
                 "session auth requires CID_SWITCHPORTAL_USERNAME/PASSWORD"
             )
         url = urljoin(self._base_url.rstrip("/") + "/", self._login_path.lstrip("/"))
-        response = self._session.post(
-            url,
-            json={"username": self._username, "password": self._password},
-            headers=self._headers,
-            timeout=self._timeout,
-        )
+        try:
+            response = self._session.post(
+                url,
+                json={"username": self._username, "password": self._password},
+                headers=self._headers,
+                timeout=self._timeout,
+            )
+        except requests.RequestException as exc:
+            # Never surface the request URL/query string in persisted errors.
+            raise PortalError(f"portal login request failed ({type(exc).__name__})") from None
         try:
             response.raise_for_status()
         except requests.HTTPError as exc:
@@ -206,13 +229,17 @@ class SwitchPortalClient:
         response = None
         for attempt in range(2):
             self._login()
-            response = self._session.get(
-                url,
-                params=params,
-                auth=self._auth,
-                headers=self._headers,
-                timeout=self._timeout,
-            )
+            try:
+                response = self._session.get(
+                    url,
+                    params=params,
+                    auth=self._auth,
+                    headers=self._headers,
+                    timeout=self._timeout,
+                )
+            except requests.RequestException as exc:
+                # Never surface the request URL/query string in persisted errors.
+                raise PortalError(f"portal request failed ({type(exc).__name__})") from None
             try:
                 response.raise_for_status()
                 break

@@ -35,14 +35,16 @@ async def test_full_queue_drops_instead_of_blocking():
 
 async def test_run_flushes_in_the_background_and_stops_cleanly():
     seen: list[int] = []
+    flushed = asyncio.Event()
 
     async def flush(numbers):
         seen.extend(numbers)
+        flushed.set()
 
     buffer = NumberBuffer(flush, maxsize=10, batch_size=10)
     buffer.start()
     buffer.put(7)
-    await asyncio.sleep(0.05)
+    await asyncio.wait_for(flushed.wait(), timeout=2)
     await buffer.stop()
 
     assert 7 in seen

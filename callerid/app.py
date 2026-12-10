@@ -32,6 +32,7 @@ from callerid.jobs.cdr_sync import CdrSyncJob
 from callerid.loadmonitor import LoadMonitor
 from callerid.logging_config import configure_logging
 from callerid.settings import Settings, load_settings
+from callerid.watchdog import SystemdWatchdog
 
 configure_logging()
 logger = logging.getLogger("callerid.app")
@@ -42,9 +43,9 @@ class AppState:
 
     def __init__(self, settings: Settings) -> None:
         self.settings = settings
-        self.registry = Registry(settings.db_path)
-        self.table = ProviderTable(settings.csv_path)
         self.block_index = BlockIndex()
+        self.registry = Registry(settings.db_path, block_index=self.block_index)
+        self.table = ProviderTable(settings.csv_path)
         self.generator = GenerationService(self.table)
         self.buffer = NumberBuffer(
             self._flush_numbers,
@@ -61,29 +62,11 @@ class AppState:
         self.worker: CheckWorker | None = None
         self.cdr_client: SwitchPortalClient | None = None
         self.cdr_job: CdrSyncJob | None = None
+        self.watchdog = SystemdWatchdog()
         self._tasks: list[asyncio.Task] = []
 
         if settings.cdr_sync_configured:
-            mode = settings.switchportal_auth
-            self.cdr_client = SwitchPortalClient(
-                settings.switchportal_url,
-                settings.cdr_paths,
-                auth_mode=mode,
-                username=(
-                    settings.switchportal_username
-                    if mode in ("session", "basic")
-                    else ""
-                ),
-                password=(
-                    settings.switchportal_password
-                    if mode in ("session", "basic")
-                    else ""
-                ),
-                token=settings.switchportal_token if mode == "token" else "",
-                records_key=settings.switchportal_records_key,
-                direction=settings.switchportal_direction,
-                customer_id=settings.switchportal_customer_id,
-            )
+            self.cdr_client = SwitchPortalClient.from_settings(settings)
             self.cdr_job = CdrSyncJob(
                 self.registry, self.cdr_client, settings, self.load, self.block_index
             )
@@ -101,8 +84,9 @@ class AppState:
         if recovered:
             logger.warning("Recovered %d stale 'checking' rows at startup", recovered)
 
-        blocked = await self.registry.numbers.blocked_numbers()
-        self.block_index.rebuild(blocked)
+        self.block_index.rebuild(())
+        async for number in self.registry.numbers.iter_blocked_numbers():
+            self.block_index.add(number)
         logger.info("Loaded %d blocked numbers into the in-memory index", len(self.block_index))
         if len(self.block_index) >= SIZE_WARN_THRESHOLD:
             logger.warning(
@@ -129,6 +113,10 @@ class AppState:
             self._tasks.append(
                 asyncio.create_task(self.cdr_job.run_daily(), name="cdr-sync")
             )
+        if self.watchdog.enabled:
+            self._tasks.append(
+                asyncio.create_task(self.watchdog.run(), name="systemd-watchdog")
+            )
 
         if not settings.api_key_required:
             logger.warning(
@@ -137,6 +125,7 @@ class AppState:
             )
 
     async def shutdown(self) -> None:
+        self.watchdog.stop()
         self.load.stop()
         if self.worker is not None:
             self.worker.stop()

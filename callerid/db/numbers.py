@@ -5,11 +5,12 @@ from __future__ import annotations
 import time
 from collections.abc import Iterable
 
+from callerid.db.block_index import BlockIndex
 from callerid.db.database import Database
 from callerid.flags import BLOCK_MASK, NO_CHECK_MASK, is_allowed, is_blocked
 from callerid.models import ScrapeResult
 from callerid.phone import to_number
-from callerid.statuses import DONE, FAILED, PENDING
+from callerid.statuses import CHECKING, DONE, FAILED, PENDING
 
 
 def _key(number: str | int) -> int:
@@ -19,8 +20,9 @@ def _key(number: str | int) -> int:
 class NumberRepository:
     """Lookups, enqueueing, verdict filing, and flag maintenance."""
 
-    def __init__(self, db: Database) -> None:
+    def __init__(self, db: Database, block_index: BlockIndex | None = None) -> None:
         self.db = db
+        self.block_index = block_index
 
     # -- reads ---------------------------------------------------------------
 
@@ -61,6 +63,14 @@ class NumberRepository:
         )
         return [row[0] for row in rows]
 
+    async def iter_blocked_numbers(self):
+        """Stream blocked numbers instead of materialising a list and a set at startup."""
+        async with self.db.conn.execute(
+            f"SELECT number FROM numbers WHERE (flags & {BLOCK_MASK}) != 0"
+        ) as cursor:
+            async for row in cursor:
+                yield row[0]
+
     # -- writes --------------------------------------------------------------
 
     async def enqueue_if_new(self, number: str | int, now: float | None = None) -> bool:
@@ -90,40 +100,60 @@ class NumberRepository:
             rows,
         )
 
-    async def save_verdict(self, number: str | int, flag: int, result: ScrapeResult) -> None:
-        """File a verdict by OR-ing ``flag`` and recording the reputation detail."""
+    async def save_verdict(
+        self,
+        number: str | int,
+        flag: int,
+        result: ScrapeResult,
+        claimed_at: float | None = None,
+    ) -> None:
+        """File a verdict by OR-ing ``flag`` and recording the reputation detail.
+
+        When ``claimed_at`` is given the update only applies while the row is still the same
+        claim; a stale worker cannot overwrite a row that was reclaimed in the meantime.
+        """
         reputation, rk_status, reports, calls, last_call, scraped_at = result.columns()
-        await self.db.execute(
-            """
+        sql = """
             UPDATE numbers
             SET flags = flags | ?, state = ?, reputation = ?, robokiller_status = ?,
                 user_reports = ?, total_calls = ?, last_call = ?, scraped_at = ?,
                 last_error = NULL, updated_at = ?
             WHERE number = ?
-            """,
-            (
-                flag,
-                DONE,
-                reputation,
-                rk_status,
-                reports,
-                calls,
-                last_call,
-                scraped_at,
-                time.time(),
-                _key(number),
-            ),
+            """
+        params: tuple = (
+            flag,
+            DONE,
+            reputation,
+            rk_status,
+            reports,
+            calls,
+            last_call,
+            scraped_at,
+            time.time(),
+            _key(number),
         )
+        if claimed_at is not None:
+            sql += " AND state = ? AND claimed_at = ?"
+            params += (CHECKING, claimed_at)
+        await self.db.execute(sql, params)
 
     async def add_flags_many(self, numbers: Iterable[str | int], flag: int) -> int:
+        """OR a flag into existing rows.
+
+        Block bits are also added to the serving ``BlockIndex`` when one is wired, so this
+        path cannot leave the hot-path filter stale.
+        """
         keys = [_key(n) for n in numbers]
         if not keys:
             return 0
         placeholders = ",".join("?" for _ in keys)
-        return await self.db.execute(
+        rowcount = await self.db.execute(
             f"UPDATE numbers SET flags = flags | ?, updated_at = ? WHERE number IN ({placeholders})",
             (flag, time.time(), *keys),
         )
+        if flag & BLOCK_MASK and self.block_index is not None:
+            self.block_index.add_many(keys)
+        return rowcount
 
     async def upsert_flags_many(
         self, numbers: Iterable[str | int], flag: int, now: float | None = None
@@ -144,35 +174,48 @@ class NumberRepository:
             VALUES (?, ?, ?, 0, 0, ?, ?)
             ON CONFLICT(number) DO UPDATE SET
                 flags = numbers.flags | excluded.flags,
-                state = excluded.state,
-                next_attempt_at = 0,
+                state = CASE
+                    WHEN numbers.state = 'checking' THEN numbers.state
+                    ELSE excluded.state END,
+                next_attempt_at = CASE
+                    WHEN numbers.state = 'checking' THEN numbers.next_attempt_at
+                    ELSE 0 END,
                 updated_at = excluded.updated_at
             """,
             rows,
         )
 
-    async def mark_done(self, number: str | int) -> bool:
+    async def mark_done(self, number: str | int, claimed_at: float | None = None) -> bool:
         """Resolve a row without a scrape (used for Priority numbers)."""
-        rowcount = await self.db.execute(
-            "UPDATE numbers SET state = ?, next_attempt_at = 0, updated_at = ? WHERE number = ?",
-            (DONE, time.time(), _key(number)),
+        sql = (
+            "UPDATE numbers SET state = ?, next_attempt_at = 0, updated_at = ? "
+            "WHERE number = ?"
         )
+        params: tuple = (DONE, time.time(), _key(number))
+        if claimed_at is not None:
+            sql += " AND state = ? AND claimed_at = ?"
+            params += (CHECKING, claimed_at)
+        rowcount = await self.db.execute(sql, params)
         return rowcount > 0
 
-    async def mark_failed(self, number: str | int, error: str, attempts: int) -> None:
+    async def mark_failed(
+        self, number: str | int, error: str, attempts: int, claimed_at: float | None = None
+    ) -> None:
         """Terminal state for numbers that exhausted their retry budget.
 
         Kept unblocked and unallowed: we never got a real verdict, so we must not claim the
         number is safe *or* bad. It simply stops consuming worker capacity.
         """
-        await self.db.execute(
-            """
+        sql = """
             UPDATE numbers
             SET state = ?, attempts = ?, last_error = ?, updated_at = ?
             WHERE number = ?
-            """,
-            (FAILED, attempts, error, time.time(), _key(number)),
-        )
+            """
+        params: tuple = (FAILED, attempts, error, time.time(), _key(number))
+        if claimed_at is not None:
+            sql += " AND state = ? AND claimed_at = ?"
+            params += (CHECKING, claimed_at)
+        await self.db.execute(sql, params)
 
     async def requeue_stale_failed(self, cutoff: float, now: float | None = None) -> int:
         """Return stale ``failed`` rows to ``pending`` (fresh budget).

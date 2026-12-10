@@ -1,0 +1,10 @@
+/var/log/callerid-api-*.log {
+    su root syslog
+    weekly
+    rotate 8
+    compress
+    delaycompress
+    missingok
+    notifempty
+    copytruncate
+}

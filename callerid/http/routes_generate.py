@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, HTTPException, Request, Response
 from fastapi.responses import PlainTextResponse
 
 from callerid.db.registry import Registry
@@ -12,7 +12,6 @@ from callerid.http.deps import (
     BlockIndexDep,
     BufferDep,
     GeneratorDep,
-    LoadDep,
     MaxAttemptsDep,
     RegistryDep,
 )
@@ -23,28 +22,31 @@ router = APIRouter()
 
 @router.get("/generate", response_class=PlainTextResponse)
 async def generate(
+    request: Request,
+    response: Response,
     cid: str,
     generator: GeneratorDep,
     block_index: BlockIndexDep,
     buffer: BufferDep,
-    load: LoadDep,
     max_attempts: MaxAttemptsDep,
     _auth: AuthRequired,
 ) -> str:
+    if request.method == "HEAD":
+        # Starlette registers HEAD on GET routes; HEAD must not consume a candidate.
+        raise HTTPException(status_code=405, detail="HEAD not supported")
+    response.headers["Cache-Control"] = "no-store, private"
+    response.headers["Vary"] = "X-API-Key"
     try:
         national = normalize_cid(cid)
     except InvalidCid:
         raise HTTPException(status_code=400, detail="Invalid CID") from None
 
-    load.note_request(1)
+    # No database access on this path: the in-memory index filters candidates and the
+    # buffer accepts the accepted number without blocking.
     try:
-        # No database access on this path: the in-memory index filters candidates and the
-        # buffer accepts the accepted number without blocking.
         return generator.resolve(national, block_index, buffer, max_attempts)
     except NoUsableNumber:
         raise HTTPException(status_code=503, detail="No usable number available") from None
-    finally:
-        load.note_request(-1)
 
 
 async def _health(registry: Registry) -> PlainTextResponse:

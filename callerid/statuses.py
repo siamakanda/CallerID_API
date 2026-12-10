@@ -16,6 +16,5 @@ DONE = "done"          # a verdict was filed (allow or block)
 FAILED = "failed"      # retries exhausted; no verdict was ever obtained
 
 ALL = frozenset({PENDING, CHECKING, DONE, FAILED})
-TERMINAL = frozenset({DONE, FAILED})
 
 # The registry is permanent: no row is ever deleted.

@@ -7,6 +7,7 @@ import time
 
 import pytest
 
+from callerid.db.block_index import BlockIndex
 from callerid.db.jobs import DONE as JOB_DONE
 from callerid.db.jobs import PARTIAL, RUNNING
 from callerid.db.registry import Registry
@@ -511,7 +512,7 @@ async def test_job_run_columns_are_added_to_an_older_table(tmp_path):
             row["name"]
             for row in await registry.db.fetch_all("PRAGMA table_info(job_runs)")
         }
-        assert {"rows_seen", "rows_imported", "rows_invalid"} <= columns
+        assert {"rows_seen", "rows_imported", "rows_invalid", "page_attempts"} <= columns
     finally:
         await registry.close()
 
@@ -519,3 +520,47 @@ async def test_job_run_columns_are_added_to_an_older_table(tmp_path):
 def test_migration_batches_do_not_double_count():
     # Asserts the canonical key helper used by the migration.
     assert to_number("9138452432") == NUMBER_INT
+
+
+async def test_add_flags_many_updates_the_block_index(tmp_path):
+    index = BlockIndex()
+    registry = Registry(tmp_path / "index.db", block_index=index)
+    await registry.open()
+    try:
+        await registry.numbers.enqueue_if_new(NUMBER, now=0)
+        await registry.numbers.add_flags_many([NUMBER], WIRELESS)
+        assert index.contains(NUMBER_INT)
+    finally:
+        await registry.close()
+
+
+async def test_schema_records_a_user_version(registry):
+    row = await registry.db.fetch_one("PRAGMA user_version")
+    assert row[0] >= 2
+
+
+async def test_stale_verdict_is_ignored_after_reclaim(registry):
+    await registry.numbers.enqueue_if_new(NUMBER, now=0)
+    [row] = await registry.queue.claim_batch(1, now=1)
+    assert row.claimed_at == 1
+
+    assert await registry.queue.recover_stale(cutoff=2) == 1
+    assert await registry.numbers.get_state(NUMBER) == PENDING
+
+    await registry.numbers.save_verdict(
+        NUMBER_INT, ALLOWED, verdict(), claimed_at=row.claimed_at
+    )
+
+    assert await registry.numbers.get_state(NUMBER) == PENDING
+    assert await registry.numbers.get_flags(NUMBER) == 0
+
+
+async def test_upsert_flags_does_not_clobber_an_inflight_check(registry):
+    await registry.numbers.enqueue_if_new(NUMBER, now=0)
+    claimed = await registry.queue.claim_batch(1, now=1)
+    assert len(claimed) == 1
+
+    await registry.numbers.upsert_flags_many([NUMBER], WIRELESS)
+
+    assert await registry.numbers.get_state(NUMBER) == CHECKING
+    assert (await registry.numbers.get_flags(NUMBER)) & WIRELESS

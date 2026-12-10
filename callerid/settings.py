@@ -36,11 +36,20 @@ def _env_float(name: str, default: float) -> float:
         raise ValueError(f"{name} must be a number, got {raw!r}") from exc
 
 
+_TRUE_VALUES = frozenset({"1", "true", "yes", "on"})
+_FALSE_VALUES = frozenset({"0", "false", "no", "off"})
+
+
 def _env_bool(name: str, default: bool) -> bool:
     raw = os.environ.get(name)
-    if not raw:
+    if raw is None or not raw.strip():
         return default
-    return raw.strip().lower() in ("1", "true", "yes", "on")
+    value = raw.strip().lower()
+    if value in _TRUE_VALUES:
+        return True
+    if value in _FALSE_VALUES:
+        return False
+    raise ValueError(f"{name} must be a boolean (true/false), got {raw!r}")
 
 
 def _env_list(name: str, default: list[str] | None = None) -> list[str]:
@@ -266,7 +275,7 @@ def load_settings() -> Settings:
         buffer_max=_env_int("CID_BUFFER_MAX", 100_000),
         buffer_batch=_env_int("CID_BUFFER_BATCH", 1_000),
         switchportal_url=_env_str("CID_SWITCHPORTAL_URL", ""),
-        switchportal_auth=_env_str("CID_SWITCHPORTAL_AUTH", "token"),
+        switchportal_auth=_env_str("CID_SWITCHPORTAL_AUTH", "session"),
         switchportal_token=_env_str("CID_SWITCHPORTAL_TOKEN", ""),
         switchportal_username=_env_str_any(
             ("CID_SWITCHPORTAL_USERNAME", "PORTAL_USERNAME"), ""
@@ -277,8 +286,8 @@ def load_settings() -> Settings:
         switchportal_per_page=_env_int("CID_SWITCHPORTAL_PER_PAGE", 100),
         switchportal_direction=_env_str("CID_SWITCHPORTAL_DIRECTION", "outbound"),
         switchportal_customer_id=_env_str("CID_SWITCHPORTAL_CUSTOMER_ID", ""),
-        switchportal_ani_field=_env_str("CID_SWITCHPORTAL_ANI_FIELD", ""),
-        switchportal_records_key=_env_str("CID_SWITCHPORTAL_RECORDS_KEY", ""),
+        switchportal_ani_field=_env_str("CID_SWITCHPORTAL_ANI_FIELD", "src_number"),
+        switchportal_records_key=_env_str("CID_SWITCHPORTAL_RECORDS_KEY", "rows"),
         cdr_max_invalid_ratio=_env_float("CID_CDR_MAX_INVALID_RATIO", 0.5),
         cdr_path_wireless=_env_str("CID_CDR_PATH_WIRELESS", ""),
         cdr_path_dno=_env_str("CID_CDR_PATH_DNO", ""),

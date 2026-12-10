@@ -100,6 +100,11 @@ async def test_generate_returns_dialable_number(client):
     assert len(response.text) == 11
 
 
+async def test_generate_rejects_head(client):
+    response = await client.head("/generate", params={"cid": "19138452432"})
+    assert response.status_code == 405
+
+
 async def test_generate_rejects_invalid_cid(client):
     response = await client.get("/generate", params={"cid": "123"})
     assert response.status_code == 400

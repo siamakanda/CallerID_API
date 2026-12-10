@@ -22,7 +22,8 @@ def require_api_key(request: Request) -> None:
     if not supplied:
         raise HTTPException(status_code=401, detail="Missing X-API-Key header.")
 
+    supplied_bytes = supplied.encode("utf-8", "surrogateescape")
     for allowed in settings.allowed_api_keys:
-        if hmac.compare_digest(supplied, allowed):
+        if hmac.compare_digest(supplied_bytes, allowed.encode("utf-8")):
             return
     raise HTTPException(status_code=403, detail="Invalid API key.")

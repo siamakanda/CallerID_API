@@ -10,7 +10,6 @@ from callerid.flags import (
     RK_EXCLUDE,
     WIRELESS,
     YOUMAIL,
-    has,
     is_allowed,
     is_blocked,
     is_priority,
@@ -32,8 +31,3 @@ def test_block_bits_win_over_allow_and_priority():
 def test_unknown_number_is_not_blocked_and_not_allowed():
     assert not is_blocked(0)
     assert not is_allowed(0)
-
-
-def test_has_helper():
-    assert has(ALLOWED | PRIORITY, PRIORITY)
-    assert not has(ALLOWED, PRIORITY)

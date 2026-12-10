@@ -24,10 +24,6 @@ PRIORITY_MASK = PRIORITY
 NO_CHECK_MASK = PRIORITY | BLOCK_MASK
 
 
-def has(flags: int, bit: int) -> bool:
-    return bool(flags & bit)
-
-
 def is_blocked(flags: int) -> bool:
     return bool(flags & BLOCK_MASK)
 

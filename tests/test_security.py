@@ -94,7 +94,9 @@ async def test_each_key_in_the_list_works(app_factory, client_for):
             assert response.status_code == 200, key
 
 
-@pytest.mark.parametrize("path", ["/stats", "/whitelist", "/excludelist", "/pending", "/failed"])
+@pytest.mark.parametrize(
+    "path", ["/stats", "/whitelist", "/excludelist", "/pending", "/failed", "/priority"]
+)
 async def test_data_endpoints_require_auth(app_factory, client_for, path):
     app = await app_factory(**AUTH_ON)
     async with await client_for(app) as client:
@@ -147,3 +149,14 @@ async def test_rate_limiting_can_be_disabled(app_factory, client_for):
             for _ in range(5)
         }
     assert statuses == {200}
+
+
+async def test_non_ascii_key_is_rejected_not_crashed(app_factory, client_for):
+    app = await app_factory(**AUTH_ON)
+    async with await client_for(app) as client:
+        response = await client.get(
+            "/generate",
+            params={"cid": "9138452432"},
+            headers={"X-API-Key": b"\x80"},
+        )
+    assert response.status_code in (401, 403)

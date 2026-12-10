@@ -14,27 +14,23 @@ from pathlib import Path
 import aiosqlite
 
 from callerid.flags import ALLOWED, BLOCK_MASK, PRIORITY, RK_EXCLUDE
-from callerid.phone import InvalidCid, to_number
+from callerid.phone import InvalidCid, mask, to_number
 
 logger = logging.getLogger(__name__)
-
-
-def _mask(value: object) -> str:
-    digits = "".join(ch for ch in str(value) if ch.isdigit())
-    if not digits:
-        return "<no-digits>"
-    return "*" * max(0, len(digits) - 4) + digits[-4:]
 
 MIGRATION_BATCH = 5_000
 MIGRATION_COMMIT_ROWS = 50_000
 
-SCHEMA = """
+SCHEMA_VERSION = 2
+
+SCHEMA = f"""
 CREATE TABLE IF NOT EXISTS numbers (
     number            INTEGER PRIMARY KEY,
     flags             INTEGER NOT NULL DEFAULT 0,
     state             TEXT    NOT NULL DEFAULT 'pending',
     attempts          INTEGER NOT NULL DEFAULT 0,
     next_attempt_at   REAL    NOT NULL DEFAULT 0,
+    claimed_at        REAL    NOT NULL DEFAULT 0,
     reputation        TEXT,
     robokiller_status TEXT,
     user_reports      TEXT,
@@ -50,11 +46,12 @@ CREATE INDEX IF NOT EXISTS idx_numbers_due
     ON numbers(next_attempt_at) WHERE state = 'pending';
 CREATE INDEX IF NOT EXISTS idx_numbers_state_updated ON numbers(state, updated_at);
 CREATE INDEX IF NOT EXISTS idx_numbers_whitelist
-    ON numbers(updated_at) WHERE (flags & 1) != 0 AND (flags & 60) = 0;
+    ON numbers(updated_at)
+    WHERE (flags & {ALLOWED}) != 0 AND (flags & {BLOCK_MASK}) = 0;
 CREATE INDEX IF NOT EXISTS idx_numbers_blocked
-    ON numbers(updated_at) WHERE (flags & 60) != 0;
+    ON numbers(updated_at) WHERE (flags & {BLOCK_MASK}) != 0;
 CREATE INDEX IF NOT EXISTS idx_numbers_priority
-    ON numbers(updated_at) WHERE (flags & 2) != 0;
+    ON numbers(updated_at) WHERE (flags & {PRIORITY}) != 0;
 
 CREATE TABLE IF NOT EXISTS job_runs (
     job           TEXT NOT NULL,
@@ -67,6 +64,7 @@ CREATE TABLE IF NOT EXISTS job_runs (
     rows_seen     INTEGER NOT NULL DEFAULT 0,
     rows_imported INTEGER NOT NULL DEFAULT 0,
     rows_invalid  INTEGER NOT NULL DEFAULT 0,
+    page_attempts INTEGER NOT NULL DEFAULT 0,
     updated_at    REAL    NOT NULL,
     PRIMARY KEY (job, day, source)
 );
@@ -103,10 +101,41 @@ class Database:
         # (state, updated_at) index covers the same lookups.
         await conn.execute("DROP INDEX IF EXISTS idx_numbers_state")
         await conn.commit()
-        self._conn = conn
 
-        await self._ensure_job_columns()
-        await self._migrate_legacy()
+        self._conn = conn
+        try:
+            await self._migrate()
+            await self._migrate_legacy()
+        except BaseException:
+            await self.rollback()
+            await conn.close()
+            self._conn = None
+            raise
+
+    async def _migrate(self) -> None:
+        """Apply versioned, idempotent migrations gated by ``PRAGMA user_version``."""
+        async with self.conn.execute("PRAGMA user_version") as cursor:
+            row = await cursor.fetchone()
+        version = int(row[0]) if row else 0
+        if version >= SCHEMA_VERSION:
+            return
+
+        if version < 1:
+            await self._ensure_job_columns()
+        if version < 2:
+            await self._ensure_number_columns()
+
+        await self.conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+        await self.conn.commit()
+
+    async def _ensure_number_columns(self) -> None:
+        async with self.conn.execute("PRAGMA table_info(numbers)") as cursor:
+            columns = {row["name"] for row in await cursor.fetchall()}
+        if "claimed_at" not in columns:
+            await self.conn.execute(
+                "ALTER TABLE numbers ADD COLUMN claimed_at REAL NOT NULL DEFAULT 0"
+            )
+        await self.conn.commit()
 
     async def _ensure_job_columns(self) -> None:
         """Add CDR counter columns to a ``job_runs`` table created by an older build."""
@@ -116,6 +145,7 @@ class Database:
             "rows_seen": "INTEGER NOT NULL DEFAULT 0",
             "rows_imported": "INTEGER NOT NULL DEFAULT 0",
             "rows_invalid": "INTEGER NOT NULL DEFAULT 0",
+            "page_attempts": "INTEGER NOT NULL DEFAULT 0",
         }
         for name, ddl in additions.items():
             if name not in columns:
@@ -126,8 +156,18 @@ class Database:
 
     async def close(self) -> None:
         if self._conn is not None:
+            await self.rollback()
             await self._conn.close()
             self._conn = None
+
+    async def rollback(self) -> None:
+        """Roll back any open transaction on the shared connection."""
+        if self._conn is None:
+            return
+        try:
+            await self._conn.rollback()
+        except Exception:
+            logger.exception("SQLite rollback failed")
 
     @property
     def conn(self) -> aiosqlite.Connection:
@@ -190,7 +230,7 @@ class Database:
                     except (InvalidCid, TypeError, ValueError):
                         invalid += 1
                         if len(invalid_samples) < 5:
-                            invalid_samples.append(_mask(row["phone_number"]))
+                            invalid_samples.append(mask(row["phone_number"]))
                         continue
 
                     status = row["status"]
@@ -318,26 +358,38 @@ class Database:
     async def execute(self, sql: str, params: tuple = ()) -> int:
         """Run a write inside the lock. Returns ``rowcount``."""
         async with self.write_lock:
-            async with self.conn.execute(sql, params) as cursor:
-                rowcount = cursor.rowcount
-            await self.conn.commit()
+            try:
+                async with self.conn.execute(sql, params) as cursor:
+                    rowcount = cursor.rowcount
+                await self.conn.commit()
+            except BaseException:
+                await self.rollback()
+                raise
             return rowcount
 
     async def execute_many(self, sql: str, rows) -> int:
         async with self.write_lock:
-            async with self.conn.executemany(sql, rows) as cursor:
-                rowcount = cursor.rowcount
-            await self.conn.commit()
+            try:
+                async with self.conn.executemany(sql, rows) as cursor:
+                    rowcount = cursor.rowcount
+                await self.conn.commit()
+            except BaseException:
+                await self.rollback()
+                raise
             return rowcount
 
     async def maintain(self) -> None:
         """Run cheap periodic SQLite maintenance (planner stats + passive WAL checkpoint)."""
         async with self.write_lock:
-            async with self.conn.execute("PRAGMA optimize") as cursor:
-                await cursor.fetchall()
-            async with self.conn.execute("PRAGMA wal_checkpoint(PASSIVE)") as cursor:
-                await cursor.fetchall()
-            await self.conn.commit()
+            try:
+                async with self.conn.execute("PRAGMA optimize") as cursor:
+                    await cursor.fetchall()
+                async with self.conn.execute("PRAGMA wal_checkpoint(PASSIVE)") as cursor:
+                    await cursor.fetchall()
+                await self.conn.commit()
+            except BaseException:
+                await self.rollback()
+                raise
 
     async def fetch_one(self, sql: str, params: tuple = ()) -> aiosqlite.Row | None:
         async with self.conn.execute(sql, params) as cursor:

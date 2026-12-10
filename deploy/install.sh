@@ -51,8 +51,10 @@ if [[ -f "$ENV_FILE" ]]; then
     echo "    $ENV_FILE already exists; leaving it untouched."
 else
     install -m 600 -o root -g root "$APP_DIR/deploy/callerid-api.env.example" "$ENV_FILE"
-    echo "    Created $ENV_FILE from the example."
-    echo "    !! EDIT IT NOW: set CID_API_KEYS to a long random value !!"
+    KEY="$("$VENV/bin/python" -c 'import secrets; print(secrets.token_urlsafe(32))')"
+    sed -i "s|^CID_API_KEYS=.*|CID_API_KEYS=$KEY|" "$ENV_FILE"
+    echo "    Created $ENV_FILE from the example with a random CID_API_KEYS."
+    echo "    Review $ENV_FILE before exposing the service."
 fi
 
 echo "==> Installing systemd unit"
@@ -85,8 +87,8 @@ Next steps:
        cp deploy/nginx-callerid-api.conf /etc/nginx/sites-available/callerid-api
        ln -s /etc/nginx/sites-available/callerid-api /etc/nginx/sites-enabled/
        nginx -t && systemctl reload nginx
-  4. Obtain TLS:  certbot --nginx -d cidapi.callengine.org
-  5. Verify externally:  curl https://cidapi.callengine.org/health
+  4. Obtain TLS:  certbot --nginx -d cidapi.autovoiceintegration.com
+  5. Verify externally:  curl https://cidapi.autovoiceintegration.com/health
   6. Set up the backup cron:  see deploy/backup.sh
 
 NEXT

@@ -52,7 +52,8 @@ class ScrapeResult:
 
 @dataclass(frozen=True, slots=True)
 class PendingNumber:
-    """A row claimed from the queue, with its retry count."""
+    """A row claimed from the queue, with its retry count and claim lease."""
 
     phone_number: str
     attempts: int
+    claimed_at: float = 0.0

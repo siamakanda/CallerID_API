@@ -21,17 +21,17 @@ import sys
 from datetime import UTC, datetime
 from pathlib import Path
 
-from callerid.flags import ALLOWED, BLOCK_MASK, NO_CHECK_MASK, PRIORITY
+from callerid.db.reports import LIST_PREDICATES
+from callerid.flags import ALLOWED, BLOCK_MASK, PRIORITY
 
-# Display name -> SQL predicate over the new schema. Must match ReportRepository: a row that
-# is already blocked or Priority is not counted as pending/checking/failed work.
+# Display name -> the same predicates ReportRepository uses, so the CLI and API cannot drift.
 LIST_KIND = {
-    "whitelist": f"(flags & {ALLOWED}) != 0 AND (flags & {BLOCK_MASK}) = 0",
-    "excludelist": f"(flags & {BLOCK_MASK}) != 0",
-    "pending": f"state = 'pending' AND (flags & {NO_CHECK_MASK}) = 0",
-    "checking": f"state = 'checking' AND (flags & {NO_CHECK_MASK}) = 0",
-    "failed": f"state = 'failed' AND (flags & {NO_CHECK_MASK}) = 0",
-    "priority": f"(flags & {PRIORITY}) != 0",
+    "whitelist": LIST_PREDICATES["whitelisted"],
+    "excludelist": LIST_PREDICATES["excluded"],
+    "pending": LIST_PREDICATES["pending"],
+    "checking": LIST_PREDICATES["checking"],
+    "failed": LIST_PREDICATES["failed"],
+    "priority": LIST_PREDICATES["priority"],
 }
 
 STATE_ORDER = ["pending", "checking", "done", "failed"]
