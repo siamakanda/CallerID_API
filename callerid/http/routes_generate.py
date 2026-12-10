@@ -53,13 +53,13 @@ async def _health(registry: Registry) -> PlainTextResponse:
     return PlainTextResponse("OK")
 
 
-@router.get("/health", response_class=PlainTextResponse)
+@router.api_route("/health", methods=["GET", "HEAD"], response_class=PlainTextResponse)
 async def health(registry: RegistryDep) -> PlainTextResponse:
     """Liveness plus readiness: fails when the database is unreachable."""
     return await _health(registry)
 
 
-@router.get("/", response_class=PlainTextResponse)
+@router.api_route("/", methods=["GET", "HEAD"], response_class=PlainTextResponse)
 async def root(registry: RegistryDep) -> PlainTextResponse:
     """Home page: same health check as /health."""
     return await _health(registry)

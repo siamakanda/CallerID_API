@@ -82,6 +82,9 @@ async def test_health(client):
     assert response.status_code == 200
     assert response.text == "OK"
 
+    head = await client.head("/health")
+    assert head.status_code == 200
+
 
 async def test_health_reports_unhealthy_when_db_closed(app, client):
     await app.state.callerid.registry.close()
