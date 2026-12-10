@@ -109,6 +109,7 @@ class SwitchPortalClient:
         session: requests.Session | None = None,
         records_key: str = "",
         direction: str = "outbound",
+        customer_id: str = "",
         login_path: str = LOGIN_PATH,
     ) -> None:
         if auth_mode not in ("session", "token", "basic"):
@@ -118,6 +119,7 @@ class SwitchPortalClient:
         self._timeout = timeout
         self._records_key = records_key
         self._direction = direction
+        self._customer_id = customer_id
         self._auth_mode = auth_mode
         self._username = username
         self._password = password
@@ -192,6 +194,8 @@ class SwitchPortalClient:
             "page": page,
             "per_page": per_page,
         }
+        if self._customer_id:
+            params["customer_id"] = self._customer_id
         block_type = BLOCK_TYPES.get(source)
         if block_type:
             params["block_type"] = block_type

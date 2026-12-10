@@ -86,6 +86,20 @@ def test_block_types_map_to_the_portal_values():
         assert session.calls[0][1]["params"]["block_type"] == block_type
 
 
+def test_customer_filter_is_sent_when_configured():
+    session = FakeSession([])
+    client = SwitchPortalClient(
+        "https://portal.test",
+        {"wireless": "/cdr"},
+        auth_mode="token",
+        token="tok",
+        customer_id="204",
+        session=session,
+    )
+    client.fetch_page("wireless", "a", "b", 1, 100)
+    assert session.calls[0][1]["params"]["customer_id"] == "204"
+
+
 def test_priority_adds_duration_filter():
     session = FakeSession([])
     client = SwitchPortalClient(

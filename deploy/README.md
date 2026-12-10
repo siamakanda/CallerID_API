@@ -152,7 +152,7 @@ The response uses a top-level `rows` list and the caller ANI is `src_number`
 `direction=outbound`, `block_type` (`wireless_ani`/`dno`/`youmail`) or `dur_min=120` for
 priority, and `dt_from`/`dt_to` in `YYYY-MM-DDTHH:MM` (`00:00`–`23:59`). Progress is recorded in
 `job_runs`, so a crashed run resumes at the next page and a re-run is idempotent. The page size
-is pinned per run, so changing `CID_SWITCHPORTAL_PER_PAGE` cannot shift a resume.
+is pinned per run, so changing `CID_SWITCHPORTAL_PER_PAGE` cannot shift a resume. The portal caps the page size at 100.
 
 The defaults already match SwitchPortal (`rows` / `src_number`); override
 `CID_SWITCHPORTAL_ANI_FIELD` / `CID_SWITCHPORTAL_RECORDS_KEY` only if the portal changes. A

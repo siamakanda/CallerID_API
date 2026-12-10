@@ -252,6 +252,19 @@ async def test_unconfigured_job_returns_empty(registry, make_settings):
     assert await job.run() == {}
 
 
+def test_job_name_is_scoped_by_customer(registry, make_settings):
+    unscoped = CdrSyncJob(registry, FakeClient(), cdr_settings(make_settings), FakeLoad())
+    scoped = CdrSyncJob(
+        registry,
+        FakeClient(),
+        cdr_settings(make_settings, switchportal_customer_id="204"),
+        FakeLoad(),
+    )
+
+    assert unscoped._job_name() == "cdr_sync"
+    assert scoped._job_name() == "cdr_sync:c204"
+
+
 async def test_in_flight_requests_do_not_block_cdr(registry, make_settings):
     # CPU load is fine; the API being busy must not starve the sync.
     settings = cdr_settings(make_settings)

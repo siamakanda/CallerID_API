@@ -155,6 +155,11 @@ class CdrSyncJob:
         self.clock = lambda: datetime.now(UTC)
         self.monotonic = time.monotonic
 
+    def _job_name(self) -> str:
+        """Scope progress by customer, so changing the filter re-imports cleanly."""
+        customer = (self.settings.switchportal_customer_id or "").strip()
+        return f"{JOB_NAME}:c{customer}" if customer else JOB_NAME
+
     def _deadlines(self, deadline_minutes: int | None) -> tuple[float, float]:
         minutes = (
             self.settings.cdr_sync_deadline_minutes
@@ -229,12 +234,13 @@ class CdrSyncJob:
 
     async def _days_due(self, now: datetime) -> list[str]:
         """Previous day plus incomplete/missing days inside ``CID_CDR_CATCHUP_DAYS``."""
+        job = self._job_name()
         current = now.replace(tzinfo=UTC) if now.tzinfo is None else now.astimezone(UTC)
         today = current.date()
         days = {(today - timedelta(days=1)).isoformat()}
 
         since = (today - timedelta(days=self.settings.cdr_catchup_days + 1)).isoformat()
-        for day in await self.registry.jobs.incomplete_days(JOB_NAME, since):
+        for day in await self.registry.jobs.incomplete_days(job, since):
             days.add(day)
 
         configured = [s.name for s in SOURCES if self.settings.cdr_paths.get(s.name)]
@@ -242,7 +248,7 @@ class CdrSyncJob:
             day = (today - timedelta(days=offset)).isoformat()
             if day in days:
                 continue
-            done = await self.registry.jobs.done_sources(JOB_NAME, day)
+            done = await self.registry.jobs.done_sources(job, day)
             if any(source not in done for source in configured):
                 days.add(day)
 
@@ -259,21 +265,22 @@ class CdrSyncJob:
         *,
         force: bool,
     ) -> str:
+        job = self._job_name()
         if not self.settings.cdr_paths.get(source.name):
             return "skipped"
 
-        existing = await self.registry.jobs.get(JOB_NAME, day, source.name)
+        existing = await self.registry.jobs.get(job, day, source.name)
         if existing is not None and existing["status"] == DONE and not force:
             return "skipped"
 
         if self.monotonic() >= run_deadline:
             await self.registry.jobs.finish(
-                JOB_NAME, day, source.name, PARTIAL, "run deadline reached"
+                job, day, source.name, PARTIAL, "run deadline reached"
             )
             return "partial"
 
         start = await self.registry.jobs.start(
-            JOB_NAME, day, source.name, self.settings.switchportal_per_page
+            job, day, source.name, self.settings.switchportal_per_page
         )
         per_page = start.per_page
         page = start.last_page + 1
@@ -282,19 +289,19 @@ class CdrSyncJob:
             while True:
                 if self.monotonic() >= run_deadline:
                     await self.registry.jobs.finish(
-                        JOB_NAME, day, source.name, PARTIAL, "run deadline reached"
+                        job, day, source.name, PARTIAL, "run deadline reached"
                     )
                     return "partial"
 
                 if page > self.settings.cdr_max_pages:
                     await self.registry.jobs.finish(
-                        JOB_NAME, day, source.name, PARTIAL, "max pages reached"
+                        job, day, source.name, PARTIAL, "max pages reached"
                     )
                     return "partial"
 
                 if not await self._wait_for_capacity(load_deadline, run_deadline):
                     await self.registry.jobs.finish(
-                        JOB_NAME, day, source.name, PARTIAL, "load deadline reached"
+                        job, day, source.name, PARTIAL, "load deadline reached"
                     )
                     return "partial"
 
@@ -303,9 +310,9 @@ class CdrSyncJob:
                 )
                 if not records:
                     await self.registry.jobs.set_page(
-                        JOB_NAME, day, source.name, page - 1, DONE
+                        job, day, source.name, page - 1, DONE
                     )
-                    await self.registry.jobs.finish(JOB_NAME, day, source.name, DONE)
+                    await self.registry.jobs.finish(job, day, source.name, DONE)
                     return "done"
 
                 numbers, invalid = normalize_records(
@@ -313,7 +320,7 @@ class CdrSyncJob:
                 )
                 if not numbers:
                     await self.registry.jobs.add_counts(
-                        JOB_NAME,
+                        job,
                         day,
                         source.name,
                         seen=len(records),
@@ -321,7 +328,7 @@ class CdrSyncJob:
                         invalid=invalid,
                     )
                     await self.registry.jobs.finish(
-                        JOB_NAME,
+                        job,
                         day,
                         source.name,
                         FAILED,
@@ -333,7 +340,7 @@ class CdrSyncJob:
                 ratio = invalid / len(records)
                 if ratio > self.settings.cdr_max_invalid_ratio:
                     await self.registry.jobs.add_counts(
-                        JOB_NAME,
+                        job,
                         day,
                         source.name,
                         seen=len(records),
@@ -341,7 +348,7 @@ class CdrSyncJob:
                         invalid=invalid,
                     )
                     await self.registry.jobs.finish(
-                        JOB_NAME,
+                        job,
                         day,
                         source.name,
                         PARTIAL,
@@ -354,7 +361,7 @@ class CdrSyncJob:
                     self.block_index.add_many(numbers)
 
                 await self.registry.jobs.add_counts(
-                    JOB_NAME,
+                    job,
                     day,
                     source.name,
                     seen=len(records),
@@ -362,7 +369,7 @@ class CdrSyncJob:
                     invalid=invalid,
                 )
                 await self.registry.jobs.set_page(
-                    JOB_NAME, day, source.name, page, RUNNING
+                    job, day, source.name, page, RUNNING
                 )
                 logger.info(
                     "CDR %s %s page %d: %d numbers (%d invalid)",
@@ -377,7 +384,7 @@ class CdrSyncJob:
             raise
         except Exception as exc:
             logger.exception("CDR sync failed for %s on %s", source.name, day)
-            await self.registry.jobs.finish(JOB_NAME, day, source.name, FAILED, str(exc))
+            await self.registry.jobs.finish(job, day, source.name, FAILED, str(exc))
             return "failed"
 
     def _cpu_paused(self) -> bool:
@@ -509,6 +516,7 @@ def main(argv: list[str] | None = None) -> int:
         token=settings.switchportal_token if mode == "token" else "",
         records_key=settings.switchportal_records_key,
         direction=settings.switchportal_direction,
+        customer_id=settings.switchportal_customer_id,
     )
     try:
         records = client.fetch_page(args.source, dt_from, dt_to, args.page, per_page)

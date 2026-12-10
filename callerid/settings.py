@@ -148,8 +148,9 @@ class Settings:
     switchportal_token: str = ""
     switchportal_username: str = ""
     switchportal_password: str = ""
-    switchportal_per_page: int = 50
+    switchportal_per_page: int = 100
     switchportal_direction: str = "outbound"
+    switchportal_customer_id: str = ""
     switchportal_ani_field: str = "src_number"
     switchportal_records_key: str = "rows"
     cdr_max_invalid_ratio: float = 0.5
@@ -204,8 +205,8 @@ class Settings:
             raise ValueError("cdr_retry_minutes must not be negative")
         if self.cdr_retry_attempts < 0:
             raise ValueError("cdr_retry_attempts must not be negative")
-        if self.switchportal_per_page < 1:
-            raise ValueError("switchportal_per_page must be positive")
+        if not 1 <= self.switchportal_per_page <= 100:
+            raise ValueError("switchportal_per_page must be between 1 and 100")
         if self.switchportal_auth not in ("session", "token", "basic"):
             raise ValueError("switchportal_auth must be 'session', 'token', or 'basic'")
         if not 0.0 <= self.cdr_max_invalid_ratio <= 1.0:
@@ -273,8 +274,9 @@ def load_settings() -> Settings:
         switchportal_password=_env_str_any(
             ("CID_SWITCHPORTAL_PASSWORD", "PORTAL_PASSWORD"), ""
         ),
-        switchportal_per_page=_env_int("CID_SWITCHPORTAL_PER_PAGE", 50),
+        switchportal_per_page=_env_int("CID_SWITCHPORTAL_PER_PAGE", 100),
         switchportal_direction=_env_str("CID_SWITCHPORTAL_DIRECTION", "outbound"),
+        switchportal_customer_id=_env_str("CID_SWITCHPORTAL_CUSTOMER_ID", ""),
         switchportal_ani_field=_env_str("CID_SWITCHPORTAL_ANI_FIELD", ""),
         switchportal_records_key=_env_str("CID_SWITCHPORTAL_RECORDS_KEY", ""),
         cdr_max_invalid_ratio=_env_float("CID_CDR_MAX_INVALID_RATIO", 0.5),

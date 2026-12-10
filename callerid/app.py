@@ -82,6 +82,7 @@ class AppState:
                 token=settings.switchportal_token if mode == "token" else "",
                 records_key=settings.switchportal_records_key,
                 direction=settings.switchportal_direction,
+                customer_id=settings.switchportal_customer_id,
             )
             self.cdr_job = CdrSyncJob(
                 self.registry, self.cdr_client, settings, self.load, self.block_index

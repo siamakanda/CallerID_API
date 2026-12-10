@@ -349,6 +349,8 @@ The response has a top-level `rows` list; the caller ANI is `src_number`, so
 `CID_SWITCHPORTAL_RECORDS_KEY=rows` and `CID_SWITCHPORTAL_ANI_FIELD=src_number` are the
 defaults. Requests use `direction=outbound`, `block_type` for `wireless`/`dno`/`youmail`,
 `dur_min=120` for `priority`, and the portal's `YYYY-MM-DDTHH:MM` window (`00:00`–`23:59`).
+`CID_SWITCHPORTAL_CUSTOMER_ID` scopes every source to one customer; when set, the job key is
+`cdr_sync:c<id>` so changing scope re-imports cleanly. The portal caps `per_page` at 100.
 
 ### Sources
 
@@ -373,7 +375,7 @@ defaults. Requests use `direction=outbound`, `block_type` for `wireless`/`dno`/`
   `dt_from`/`dt_to`. Never hardcode dates. In addition to the previous day, retry
   `partial`/`failed`/`running` days and backfill missing days within
   `CID_CDR_CATCHUP_DAYS` (default 7).
-- Use the configured `CID_SWITCHPORTAL_PER_PAGE` (default 1000) and pin it in
+- Use the configured `CID_SWITCHPORTAL_PER_PAGE` (default 100; portal max 100) and pin it in
   `job_runs.per_page`. A resume must reuse the pinned value even if configuration changed.
 - Paginate until a page returns empty. Before fetching page `p`, read `job_runs`; if the run
   is `done` and this is a scheduled run, skip; if `partial`/`running`/`failed`, resume at
@@ -416,8 +418,9 @@ Extend `callerid/settings.py` (keep validation in `__post_init__`):
 | `CID_SWITCHPORTAL_USERNAME` / `PORTAL_USERNAME` | *(empty)* | session/basic username |
 | `CID_SWITCHPORTAL_PASSWORD` / `PORTAL_PASSWORD` | *(empty)* | session/basic password; never log |
 | `CID_SWITCHPORTAL_TOKEN` | *(empty)* | optional Bearer API key; never log |
-| `CID_SWITCHPORTAL_PER_PAGE` | `50` | page size, pinned per run |
+| `CID_SWITCHPORTAL_PER_PAGE` | `100` | page size (portal max 100), pinned per run |
 | `CID_SWITCHPORTAL_DIRECTION` | `outbound` | portal `direction` filter |
+| `CID_SWITCHPORTAL_CUSTOMER_ID` | *(empty)* | optional customer scope; empty = all |
 | `CID_SWITCHPORTAL_ANI_FIELD` | `src_number` | caller ANI field |
 | `CID_SWITCHPORTAL_RECORDS_KEY` | `rows` | response record list key |
 | `CID_SWITCHPORTAL_ANI_FIELD` | *(empty)* | portal ANI field; set it in production |
