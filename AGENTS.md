@@ -529,8 +529,9 @@ python -m callerid.jobs.cdr_sync --env-file /etc/callerid-api.env \
   verified, duplicate-merging).
 - [x] In-memory `BlockIndex`, bounded buffer, DB-free `/generate`.
 - [x] Load gate 75/60 @ 1s, worker priority/block skip, OR-only filing.
-- [x] `requests` SwitchPortal client (Basic auth), resumable CDR sync, daily scheduler,
-  startup catch-up, pinned page size, hard run bounds, fail-loud schema checks.
+- [x] `requests` SwitchPortal client (session login, Bearer/Basic fallback), resumable CDR
+  sync, daily scheduler, startup catch-up, pinned page size, retries, hard run bounds,
+  fail-loud schema checks.
 - [x] Deploy hardening: pre-migration backup, `TimeoutStartSec`, `.env` excluded, rollback doc.
 - [x] Real portal URL/paths, session login, `rows` envelope, `src_number` ANI; full-day
   all-source sync verified in a temp DB: 21,786 unique rows, all four sources `done` (168.9s).
@@ -538,8 +539,14 @@ python -m callerid.jobs.cdr_sync --env-file /etc/callerid-api.env \
   0 invalid, 20,970 blocked loaded into the index.
 - [x] Indicative load test: sequential 1,000 requests p50 3.2ms / p99 16.2ms; 5,000 requests at
   concurrency 20 = 231 rps, p99 311ms (Python client, auth/rate limit off).
-- [ ] Agree the target RPS/p99 and compare against the production baseline.
-- [ ] Deploy the new branch and run the one-time DB migration off-peak.
+- [x] Deployed to production on 2026-12-10: 901,364-row migration, health OK, TLS active,
+  nginx access logs redacted, pre-migration backup retained.
+- [x] First production CDR catch-up: 2026-12-08 and 2026-12-09, all four sources `done`
+  (56,766 rows seen); blocked index 53,768; priority 10,445.
+- [ ] Enable `CID_API_KEY_REQUIRED` and `CID_RATE_LIMIT_ENABLED` (owner deferred; currently
+  matching the previous production behavior).
+- [ ] Agree the target RPS/p99 and compare against a production baseline.
+- [ ] Push `smartAPI` to origin for off-host source history.
 
 ## 16. Guardrails
 
