@@ -87,7 +87,7 @@ Started 2026-12-10 ~15:22 UTC after a fresh backup and restart.
 - Window: **2026-11-09 → 2026-12-09** (last 30 complete days; today is left for the daily run)
 - Scope: **all customers**
 - Expected completion rows in `job_runs`: **124** (31 days × 4 sources)
-- Snapshot at 15:26 UTC: **16 done + 1 running**; Nov 11 wireless in progress
+- Snapshot at 15:28 UTC: **16 done + 1 running**; Nov 11 wireless page 84 (8,400 rows)
 - Rate/estimate: roughly 40–90 minutes for ~700k rows / ~7k requests
 - Service remains healthy during the backfill; block index updates per imported page
 - `wireless` for 2026-11-09 returned 0 rows and was marked done; this appears to be an empty
